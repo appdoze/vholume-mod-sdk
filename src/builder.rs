@@ -986,14 +986,72 @@ pub fn check_mod_overlaps_against_map(
     conflicts
 }
 
+fn build_func_index(cache: &Cache) -> HashMap<(String, String), &crate::cache::ScriptFunc> {
+    let mut map = HashMap::new();
+    for f in &cache.funcs {
+        map.insert((f.module.clone(), f.full_name()), f);
+    }
+    map
+}
+
+fn build_tid_and_fid_maps(old: &Cache, new: &Cache) -> (HashMap<u32, u32>, HashMap<u32, u32>) {
+    let mut new_tid_by_name: HashMap<&str, u32> = HashMap::new();
+    for (&tid, name) in &new.syms.tname_by_tid {
+        new_tid_by_name.insert(name.as_str(), tid as u32);
+    }
+    let mut tid_map = HashMap::new();
+    for (&otid, name) in &old.syms.tname_by_tid {
+        if let Some(&ntid) = new_tid_by_name.get(name.as_str()) {
+            if otid as u32 != ntid {
+                tid_map.insert(otid as u32, ntid);
+            }
+        }
+    }
+
+    // Map AngelScript CALL/CALLBND 32-bit func_ids via func_ids table (ptr -> FuncRef signature)
+    let ptr_map = old.build_bijection(new);
+    let mut new_fid_by_ptr: HashMap<u64, u32> = HashMap::new();
+    for &(fid, fptr) in &new.func_ids {
+        new_fid_by_ptr.insert(fptr, fid as u32);
+    }
+    let mut fid_map = HashMap::new();
+    for &(ofid, ofptr) in &old.func_ids {
+        if let Some(&nfptr) = ptr_map.get(&ofptr) {
+            if let Some(&nfid) = new_fid_by_ptr.get(&nfptr) {
+                if ofid as u32 != nfid {
+                    fid_map.insert(ofid as u32, nfid);
+                }
+            }
+        }
+    }
+    (tid_map, fid_map)
+}
+
 pub fn diff_caches(old: &Cache, new: &Cache) -> Value {
     let ptr_map = old.build_bijection(new);
+    let (tid_map, _) = build_tid_and_fid_maps(old, new);
+    let old_idx = build_func_index(old);
+    let new_idx = build_func_index(new);
+
+    let mut added_funcs = Vec::new();
+    let mut removed_funcs = Vec::new();
+    for f in &new.funcs {
+        if !old_idx.contains_key(&(f.module.clone(), f.full_name())) {
+            added_funcs.push(format!("{} ({}w)", f.full_name(), f.words));
+        }
+    }
+    for f in &old.funcs {
+        if !new_idx.contains_key(&(f.module.clone(), f.full_name())) {
+            removed_funcs.push(f.full_name());
+        }
+    }
+
     let mut changed_funcs = Vec::new();
     let mut shifted_props: BTreeMap<i32, HashSet<i32>> = BTreeMap::new();
-    for (fo, fn_) in old.funcs.iter().zip(&new.funcs) {
-        if fo.name != fn_.name || fo.owner != fn_.owner {
-            break;
-        }
+    for fo in &old.funcs {
+        let Some(fn_) = new_idx.get(&(fo.module.clone(), fo.full_name())) else {
+            continue;
+        };
         if fo.words != fn_.words {
             changed_funcs.push(json!({
                 "function": fo.full_name(),
@@ -1010,10 +1068,11 @@ pub fn diff_caches(old: &Cache, new: &Cache) -> Value {
         while pc < fo.words {
             let op = bo[pc * 4];
             let w = OPCODE_WORDS[op as usize] as usize;
+            if w == 0 || pc + w > fo.words { break; }
             if (op == 0x4F || op == 0xB2) && bo[pc * 4..(pc + w) * 4] != bn[pc * 4..(pc + w) * 4] {
                 let o1 = u16::from_le_bytes([bo[pc * 4 + 2], bo[pc * 4 + 3]]) as i32;
                 let o2 = u16::from_le_bytes([bn[pc * 4 + 2], bn[pc * 4 + 3]]) as i32;
-                let tid = i32::from_le_bytes(bo[pc * 4 + 4..pc * 4 + 8].try_into().unwrap());
+                let tid = i32::from_le_bytes(bn[pc * 4 + 4..pc * 4 + 8].try_into().unwrap());
                 if o1 != o2 {
                     shifted_props.entry(tid).or_default().insert(o2 - o1);
                 }
@@ -1039,6 +1098,9 @@ pub fn diff_caches(old: &Cache, new: &Cache) -> Value {
         "old_functions": old.funcs.len(),
         "new_functions": new.funcs.len(),
         "mapped_pointers": ptr_map.len(),
+        "shifted_type_ids": tid_map.len(),
+        "added_functions": added_funcs,
+        "removed_functions": removed_funcs,
         "changed_word_functions": changed_funcs,
         "shifted_property_classes": shifted,
     })
@@ -1059,6 +1121,46 @@ fn translate_u64s(buf: &[u8], ptr_map: &HashMap<u64, u64>, align: usize) -> Vec<
     out
 }
 
+/// Translate 64-bit pointers AND 32-bit AngelScript class type IDs (`0x0800xxxx`) & function IDs.
+fn translate_code_refs(
+    buf: &[u8],
+    ptr_map: &HashMap<u64, u64>,
+    tid_map: &HashMap<u32, u32>,
+    fid_map: &HashMap<u32, u32>,
+    align: usize,
+) -> Vec<u8> {
+    let mut out = buf.to_vec();
+    let mut i = 0usize;
+    while i + 4 <= out.len() {
+        if i + 8 <= out.len() {
+            let v64 = u64::from_le_bytes(out[i..i + 8].try_into().unwrap());
+            if let Some(&nv64) = ptr_map.get(&v64) {
+                out[i..i + 8].copy_from_slice(&nv64.to_le_bytes());
+                i += 8;
+                continue;
+            }
+        }
+        let v32 = u32::from_le_bytes(out[i..i + 4].try_into().unwrap());
+        let hi16 = v32 & 0xFFFF_0000;
+        if hi16 == 0x0800_0000 || hi16 == 0x0400_0000 {
+            if let Some(&ntid) = tid_map.get(&v32) {
+                out[i..i + 4].copy_from_slice(&ntid.to_le_bytes());
+                i += 4;
+                continue;
+            }
+        }
+        if let Some(&nfid) = fid_map.get(&v32) {
+            if i >= 4 && (out[i - 4] == 0x09 || out[i - 4] == 0x8B) {
+                out[i..i + 4].copy_from_slice(&nfid.to_le_bytes());
+                i += 4;
+                continue;
+            }
+        }
+        i += align;
+    }
+    out
+}
+
 /// Automatically port a JSON mod catalog from an older game cache to a newer game cache.
 pub fn port_catalog(
     old: &Cache,
@@ -1067,6 +1169,8 @@ pub fn port_catalog(
     out_path: Option<&Path>,
 ) -> Result<Value, String> {
     let ptr_map = old.build_bijection(new);
+    let (tid_map, fid_map) = build_tid_and_fid_maps(old, new);
+    let new_func_idx = build_func_index(new);
     let raw = fs::read_to_string(catalog_path.as_ref()).map_err(|e| format!("read catalog: {e}"))?;
     let mut catalog: BTreeMap<String, ModSpec> =
         serde_json::from_str(&raw).map_err(|e| format!("parse catalog: {e}"))?;
@@ -1083,7 +1187,7 @@ pub fn port_catalog(
             s.legacy.clear();
 
             if orig.len() == pat.len() && find_all(&new.bytes, &orig).len() == exp {
-                s.patched = encode_hex(&translate_u64s(&pat, &ptr_map, 4));
+                s.patched = encode_hex(&translate_code_refs(&pat, &ptr_map, &tid_map, &fid_map, 4));
                 kept += 1;
                 continue;
             }
@@ -1092,32 +1196,48 @@ pub fn port_catalog(
                 failed.push(format!("{mname}.{}: old_hits={} != exp={exp}", s.name, oh.len()));
                 continue;
             }
-            if oh[0] == old.func_refs_pos {
-                let n_orig = new.bytes[new.func_refs_pos..new.func_refs_pos + orig.len()].to_vec();
-                let n_pat = translate_u64s(&pat, &ptr_map, 1);
+            if oh[0] == old.func_refs_pos || oh[0] == old.func_ids_pos {
+                let n_base = if oh[0] == old.func_refs_pos {
+                    new.func_refs_pos
+                } else {
+                    new.func_ids_pos
+                };
+                let n_orig = new.bytes[n_base..n_base + orig.len()].to_vec();
+                let old_cnt = u32::from_le_bytes(orig[0..4].try_into().unwrap());
+                let old_pat_cnt = u32::from_le_bytes(pat[0..4].try_into().unwrap());
+                let new_cnt = u32::from_le_bytes(n_orig[0..4].try_into().unwrap());
+                let delta_cnt = old_pat_cnt.saturating_sub(old_cnt);
+                let tail_len = orig.len().saturating_sub(4);
+                let inserted_raw = &pat[4..pat.len().saturating_sub(tail_len)];
+                let inserted = if oh[0] == old.func_refs_pos {
+                    translate_u64s(inserted_raw, &ptr_map, 1)
+                } else {
+                    inserted_raw.to_vec()
+                };
+                let mut n_pat = (new_cnt + delta_cnt).to_le_bytes().to_vec();
+                n_pat.extend_from_slice(&inserted);
+                n_pat.extend_from_slice(&n_orig[4..]);
                 if find_all(&new.bytes, &n_orig).len() == exp {
                     s.original = encode_hex(&n_orig);
                     s.patched = encode_hex(&n_pat);
                     ported += 1;
-                } else { failed.push(format!("{mname}.{}: FuncRefTable mismatch", s.name)); }
-                continue;
-            }
-            if oh[0] == old.func_ids_pos {
-                let n_orig = new.bytes[new.func_ids_pos..new.func_ids_pos + orig.len()].to_vec();
-                let mut n_pat = pat[..pat.len() - 8].to_vec();
-                n_pat.extend_from_slice(&n_orig[n_orig.len() - 8..]);
-                if find_all(&new.bytes, &n_orig).len() == exp {
-                    s.original = encode_hex(&n_orig);
-                    s.patched = encode_hex(&n_pat);
-                    ported += 1;
-                } else { failed.push(format!("{mname}.{}: FuncIdTable mismatch", s.name)); }
+                } else {
+                    failed.push(format!("{mname}.{}: FuncTable mismatch", s.name));
+                }
                 continue;
             }
             if oh[0] == old.prop_refs_pos {
                 let n_orig = new.bytes[new.prop_refs_pos..new.prop_refs_pos + orig.len()].to_vec();
-                let cnt = u32::from_le_bytes(n_orig[0..4].try_into().unwrap());
-                let mut n_pat = (cnt + 1).to_le_bytes().to_vec();
-                n_pat.extend_from_slice(&pat[4..]);
+                let old_cnt = u32::from_le_bytes(orig[0..4].try_into().unwrap());
+                let old_pat_cnt = u32::from_le_bytes(pat[0..4].try_into().unwrap());
+                let new_cnt = u32::from_le_bytes(n_orig[0..4].try_into().unwrap());
+                let delta_cnt = old_pat_cnt.saturating_sub(old_cnt);
+                let tail_len = orig.len().saturating_sub(4);
+                let inserted_raw = &pat[4..pat.len().saturating_sub(tail_len)];
+                let inserted = translate_code_refs(inserted_raw, &ptr_map, &tid_map, &fid_map, 1);
+                let mut n_pat = (new_cnt + delta_cnt).to_le_bytes().to_vec();
+                n_pat.extend_from_slice(&inserted);
+                n_pat.extend_from_slice(&n_orig[4..]);
                 if find_all(&new.bytes, &n_orig).len() == exp {
                     s.original = encode_hex(&n_orig);
                     s.patched = encode_hex(&n_pat);
@@ -1135,13 +1255,12 @@ pub fn port_catalog(
                 } else { failed.push(format!("{mname}.{}: GlobalRef mismatch", s.name)); }
                 continue;
             }
-            let Some(fi) = old.funcs.iter().position(|f| f.rec_start <= oh[0] && oh[0] < f.rec_end) else {
+            let Some(fo) = old.funcs.iter().find(|f| f.rec_start <= oh[0] && oh[0] < f.rec_end) else {
                 failed.push(format!("{mname}.{}: outside function records", s.name));
                 continue;
             };
-            let fo = &old.funcs[fi];
-            let Some(fn_) = new.funcs.get(fi) else {
-                failed.push(format!("{mname}.{}: function missing in new cache", s.name));
+            let Some(&fn_) = new_func_idx.get(&(fo.module.clone(), fo.full_name())) else {
+                failed.push(format!("{mname}.{}: function {} missing in new cache", s.name, fo.full_name()));
                 continue;
             };
             let rel = oh[0] as isize - fo.code_pos as isize;
@@ -1164,7 +1283,7 @@ pub fn port_catalog(
             }
             let n_orig = new.bytes[n_pos..n_pos + orig.len()].to_vec();
             let n_pat = if pat.len() > orig.len() {
-                let mut np = translate_u64s(&pat, &ptr_map, 4);
+                let mut np = translate_code_refs(&pat, &ptr_map, &tid_map, &fid_map, 4);
                 let fid_rel = fo.fid_pos as isize - oh[0] as isize;
                 if fid_rel == (orig.len() as isize - 4) && np.len() >= 4 {
                     let tail = np.len() - 4;
@@ -1175,11 +1294,14 @@ pub fn port_catalog(
                 let patch_mask: Vec<usize> = (0..orig.len()).filter(|&i| orig[i] != pat[i]).collect();
                 let reloc_mask: HashSet<usize> = (0..orig.len()).filter(|&i| orig[i] != n_orig[i]).collect();
                 if !patch_mask.iter().any(|i| reloc_mask.contains(i)) {
+                    let pat_translated = translate_code_refs(&pat, &ptr_map, &tid_map, &fid_map, 4);
                     let mut np = n_orig.clone();
-                    for i in patch_mask { np[i] = pat[i]; }
-                    translate_u64s(&np, &ptr_map, 4)
+                    for i in patch_mask {
+                        np[i] = pat_translated[i];
+                    }
+                    np
                 } else {
-                    translate_u64s(&pat, &ptr_map, 4)
+                    translate_code_refs(&pat, &ptr_map, &tid_map, &fid_map, 4)
                 }
             };
             if find_all(&new.bytes, &n_orig).len() != exp {

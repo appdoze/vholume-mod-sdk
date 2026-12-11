@@ -514,20 +514,25 @@ impl Cache {
             for g in &new.global_refs {
                 ng.entry((&g.name, &g.module, &g.ns)).or_default().push(g.ptr);
             }
+            let mut seen_g: HashMap<(&str, &str, &str), usize> = HashMap::new();
             for g in &self.global_refs {
-                if let Some(v) = ng.get(&(&g.name, &g.module, &g.ns)) {
-                    if v.len() == 1 {
-                        ptr_map.insert(g.ptr, v[0]);
+                let key = (g.name.as_str(), g.module.as_str(), g.ns.as_str());
+                let occ = *seen_g.entry(key).and_modify(|c| *c += 1).or_insert(0);
+                if let Some(v) = ng.get(&key) {
+                    if let Some(&np) = v.get(occ).or_else(|| v.first()) {
+                        ptr_map.insert(g.ptr, np);
                     }
                 }
             }
         }
-        let mut np_map: HashMap<(&str, i32), Vec<u64>> = HashMap::new();
+        let mut np_map: HashMap<(&str, &str), Vec<u64>> = HashMap::new();
         for p in &new.prop_refs {
-            np_map.entry((&p.name, p.tid)).or_default().push(p.ptr);
+            let tn = new.syms.tname_by_tid.get(&p.tid).map(String::as_str).unwrap_or("");
+            np_map.entry((&p.name, tn)).or_default().push(p.ptr);
         }
         for p in &self.prop_refs {
-            if let Some(v) = np_map.get(&(&p.name, p.tid)) {
+            let tn = self.syms.tname_by_tid.get(&p.tid).map(String::as_str).unwrap_or("");
+            if let Some(v) = np_map.get(&(&p.name, tn)) {
                 if v.len() == 1 {
                     ptr_map.insert(p.ptr, v[0]);
                 }

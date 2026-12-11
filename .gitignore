@@ -1,0 +1,23 @@
+# Rust build outputs
+/target/
+**/*.rs.bk
+*.pdb
+*.exe
+
+# Never commit copyrighted VHOLUME / Unreal Engine game files or backups
+*.Cache
+*.Cache.*
+*.bak
+*.pak
+*.ucas
+*.utoc
+*.uasset
+*.uexp
+*.umap
+
+# Local user state & personal mod catalogs
+installed_vmods.json
+mods_catalog.json
+.env
+.DS_Store
+Thumbs.db

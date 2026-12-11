@@ -1,0 +1,27 @@
+{
+  "$schema": "../schema/vmod.schema.json",
+  "schema_version": 1,
+  "id": "example-tail-hook",
+  "name": "ExampleTailHook",
+  "version": "0.1.0",
+  "author": "your-name",
+  "description": "Minimal Hello-World template showing how to splice a verified symbolic VM tail hook without altering gameplay.",
+  "uploads_off": true,
+  "recipe": {
+    "name": "ExampleTailHook",
+    "uploads_off": true,
+    "hooks": [
+      {
+        "func": "ANewParkourCharacter::CrouchTick",
+        "site_name": "ExampleHook",
+        "script": "SUSPEND\nRET 3"
+      }
+    ],
+    "after_install": [
+      "ExampleTailHook installed"
+    ],
+    "after_uninstall": [
+      "ExampleTailHook removed"
+    ]
+  }
+}

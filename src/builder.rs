@@ -1,0 +1,1128 @@
+use crate::asm::VmAsm;
+use crate::cache::{decode_hex, encode_hex, find_all, verify_bytes, Cache, VerifyReport, OPCODE_WORDS};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+
+/// Single binary patch site used by `.vmod.json` packages and mod catalogs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SiteSpec {
+    pub name: String,
+    pub original: String,
+    pub patched: String,
+    #[serde(default)]
+    pub legacy: Vec<String>,
+    #[serde(default)]
+    pub shared: bool,
+    #[serde(default = "default_one")]
+    pub expected_count: usize,
+}
+
+fn default_one() -> usize {
+    1
+}
+
+/// Complete compiled mod definition containing all binary patch sites.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModSpec {
+    pub name: String,
+    pub sites: Vec<SiteSpec>,
+    #[serde(default)]
+    pub after_install: Vec<String>,
+    #[serde(default)]
+    pub after_uninstall: Vec<String>,
+}
+
+/// Verified build artifact returned by `ModBuilder::build(&cache)`.
+#[derive(Debug, Clone, Serialize)]
+pub struct BuiltMod {
+    pub spec: ModSpec,
+    pub verification: VerifyReport,
+}
+
+impl BuiltMod {
+    pub fn to_json_pretty(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(&self.spec).map_err(|e| e.to_string())
+    }
+
+    /// Check byte-level overlap against all mods in an existing JSON catalog file.
+    pub fn check_conflicts_against_catalog(
+        &self,
+        vanilla_cache: &Cache,
+        catalog_path: impl AsRef<Path>,
+    ) -> Result<Vec<String>, String> {
+        let raw = fs::read_to_string(catalog_path.as_ref())
+            .map_err(|e| format!("read catalog: {e}"))?;
+        let catalog: BTreeMap<String, ModSpec> =
+            serde_json::from_str(&raw).map_err(|e| format!("parse catalog: {e}"))?;
+        Ok(check_mod_overlaps_against_map(vanilla_cache, &self.spec, &catalog))
+    }
+
+    /// Insert or update this mod inside a JSON catalog file.
+    pub fn save_to_catalog(&self, catalog_path: impl AsRef<Path>) -> Result<(), String> {
+        let path = catalog_path.as_ref();
+        let mut catalog: BTreeMap<String, ModSpec> = if path.exists() {
+            let raw = fs::read_to_string(path).map_err(|e| format!("read catalog: {e}"))?;
+            serde_json::from_str(&raw).map_err(|e| format!("parse catalog: {e}"))?
+        } else {
+            BTreeMap::new()
+        };
+        catalog.insert(self.spec.name.clone(), self.spec.clone());
+        let out = serde_json::to_string_pretty(&catalog).map_err(|e| e.to_string())? + "\n";
+        fs::write(path, out).map_err(|e| format!("write catalog: {e}"))
+    }
+
+    /// Atomically apply all sites of this mod onto a target `PrecompiledScript.Cache` file
+    /// after full 2,935-function VM verification.
+    pub fn apply_to_cache_file(&self, cache_path: impl AsRef<Path>) -> Result<VerifyReport, String> {
+        let path = cache_path.as_ref();
+        let bytes = fs::read(path).map_err(|e| format!("read cache: {e}"))?;
+        let patched = apply_sites_in_memory(&bytes, &self.spec.sites)?;
+        let report = verify_bytes(&patched)?;
+        if !report.verified {
+            return Err(format!(
+                "VM verification failed ({}/{} complete, {} issues): {:?}",
+                report.complete,
+                report.functions,
+                report.issues.len(),
+                &report.issues[..report.issues.len().min(5)]
+            ));
+        }
+        let tmp = path.with_extension("Cache.tmp");
+        fs::write(&tmp, &patched).map_err(|e| format!("write tmp: {e}"))?;
+        fs::rename(&tmp, path).map_err(|e| format!("atomic rename: {e}"))?;
+        Ok(report)
+    }
+}
+
+/// Declarative JSON recipe for creating mods via HTTP REST API or CLI (`vholume-mod-api build recipe.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModRecipe {
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub uploads_off: bool,
+    #[serde(default)]
+    pub const_patches: Vec<ConstPatchRecipe>,
+    #[serde(default)]
+    pub hooks: Vec<HookRecipe>,
+    #[serde(default)]
+    pub raw_sites: Vec<SiteSpec>,
+    #[serde(default)]
+    pub after_install: Vec<String>,
+    #[serde(default)]
+    pub after_uninstall: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ConstPatchRecipe {
+    F64 {
+        func: String,
+        site_name: String,
+        old_value: f64,
+        new_value: f64,
+        #[serde(default)]
+        occurrence: usize,
+    },
+    I32 {
+        func: String,
+        site_name: String,
+        old_value: i32,
+        new_value: i32,
+        #[serde(default)]
+        occurrence: usize,
+    },
+    Bool {
+        func: String,
+        site_name: String,
+        old_value: bool,
+        new_value: bool,
+        #[serde(default)]
+        occurrence: usize,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HookRecipe {
+    pub func: String,
+    pub site_name: String,
+    pub script: String,
+    #[serde(default)]
+    pub patch_at: Option<usize>,
+    #[serde(default)]
+    pub var_space: Option<i32>,
+    #[serde(default)]
+    pub stack_needed: Option<i32>,
+}
+
+type HookClosure = Box<dyn FnOnce(&mut VmAsm<'_>) -> Result<(), String>>;
+
+enum PendingOp {
+    ConstF64 { func: String, site: String, old_v: f64, new_v: f64, occ: usize },
+    ConstI32 { func: String, site: String, old_v: i32, new_v: i32, occ: usize },
+    ConstBool { func: String, site: String, old_v: bool, new_v: bool, occ: usize },
+    HookClosure { func: String, site: String, patch_at: Option<usize>, build: HookClosure },
+    HookText { func: String, site: String, patch_at: Option<usize>, script: String, var_space: Option<i32>, stack_needed: Option<i32> },
+    RawSite(SiteSpec),
+}
+
+/// Fluent, type-safe builder for constructing verified VHOLUME mods.
+pub struct ModBuilder {
+    name: String,
+    uploads_off: bool,
+    ops: Vec<PendingOp>,
+    after_install: Vec<String>,
+    after_uninstall: Vec<String>,
+}
+
+impl ModBuilder {
+    /// Start building a new mod. Fair-play leaderboard/speedrun guards (`uploads_off`) are
+    /// enabled by default; call `.cosmetic_only_allow_uploads()` only for pure visual/UI mods.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            uploads_off: true,
+            ops: Vec::new(),
+            after_install: Vec::new(),
+            after_uninstall: Vec::new(),
+        }
+    }
+
+    /// Explicitly ensure ref-counted shared `LeaderboardUpload` + `SpeedrunSubmit` sandbox guards
+    /// are attached (already enabled by default).
+    pub fn uploads_off(mut self) -> Self {
+        self.uploads_off = true;
+        self
+    }
+
+    /// Opt out of `UploadsOff` guards (use only for strictly cosmetic/UI mods that do not alter gameplay).
+    pub fn cosmetic_only_allow_uploads(mut self) -> Self {
+        self.uploads_off = false;
+        self
+    }
+
+    pub fn after_install(mut self, lines: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.after_install = lines.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn after_uninstall(mut self, lines: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.after_uninstall = lines.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Patch the `occurrence`-th `SetV8`/`PshC8` `f64` constant matching `old_value` inside `func`.
+    pub fn patch_const_f64(
+        mut self,
+        func: impl Into<String>,
+        site_name: impl Into<String>,
+        old_value: f64,
+        new_value: f64,
+        occurrence: usize,
+    ) -> Self {
+        self.ops.push(PendingOp::ConstF64 {
+            func: func.into(),
+            site: site_name.into(),
+            old_v: old_value,
+            new_v: new_value,
+            occ: occurrence,
+        });
+        self
+    }
+
+    /// Patch the `occurrence`-th `SetV4`/`PshC4` `i32` constant matching `old_value` inside `func`.
+    pub fn patch_const_i32(
+        mut self,
+        func: impl Into<String>,
+        site_name: impl Into<String>,
+        old_value: i32,
+        new_value: i32,
+        occurrence: usize,
+    ) -> Self {
+        self.ops.push(PendingOp::ConstI32 {
+            func: func.into(),
+            site: site_name.into(),
+            old_v: old_value,
+            new_v: new_value,
+            occ: occurrence,
+        });
+        self
+    }
+
+    /// Patch the `occurrence`-th `SetV1` `bool` constant matching `old_value` inside `func`.
+    pub fn patch_const_bool(
+        mut self,
+        func: impl Into<String>,
+        site_name: impl Into<String>,
+        old_value: bool,
+        new_value: bool,
+        occurrence: usize,
+    ) -> Self {
+        self.ops.push(PendingOp::ConstBool {
+            func: func.into(),
+            site: site_name.into(),
+            old_v: old_value,
+            new_v: new_value,
+            occ: occurrence,
+        });
+        self
+    }
+
+    /// Splice a safe downward-stack VM trampoline replacing the final `RET` of `func`.
+    pub fn hook_tail<F>(
+        mut self,
+        func: impl Into<String>,
+        site_name: impl Into<String>,
+        f: F,
+    ) -> Self
+    where
+        F: FnOnce(&mut VmAsm<'_>) -> Result<(), String> + 'static,
+    {
+        self.ops.push(PendingOp::HookClosure {
+            func: func.into(),
+            site: site_name.into(),
+            patch_at: None,
+            build: Box::new(f),
+        });
+        self
+    }
+
+    /// Splice a safe downward-stack VM trampoline redirecting instruction at `word_pc` with `JMP -> tail`.
+    pub fn hook_at_word<F>(
+        mut self,
+        func: impl Into<String>,
+        site_name: impl Into<String>,
+        word_pc: usize,
+        f: F,
+    ) -> Self
+    where
+        F: FnOnce(&mut VmAsm<'_>) -> Result<(), String> + 'static,
+    {
+        self.ops.push(PendingOp::HookClosure {
+            func: func.into(),
+            site: site_name.into(),
+            patch_at: Some(word_pc),
+            build: Box::new(f),
+        });
+        self
+    }
+
+    /// Splice a symbolic AngelScript VM text script into `func`.
+    pub fn hook_text(
+        mut self,
+        func: impl Into<String>,
+        site_name: impl Into<String>,
+        patch_at: Option<usize>,
+        script: impl Into<String>,
+        var_space: Option<i32>,
+        stack_needed: Option<i32>,
+    ) -> Self {
+        self.ops.push(PendingOp::HookText {
+            func: func.into(),
+            site: site_name.into(),
+            patch_at,
+            script: script.into(),
+            var_space,
+            stack_needed,
+        });
+        self
+    }
+
+    pub fn raw_site(mut self, site: SiteSpec) -> Self {
+        self.ops.push(PendingOp::RawSite(site));
+        self
+    }
+
+    /// Construct a `ModBuilder` from a declarative JSON `ModRecipe`.
+    pub fn from_recipe(recipe: ModRecipe) -> Self {
+        let mut b = Self::new(recipe.name)
+            .after_install(recipe.after_install)
+            .after_uninstall(recipe.after_uninstall);
+        if recipe.uploads_off {
+            b = b.uploads_off();
+        }
+        for cp in recipe.const_patches {
+            b = match cp {
+                ConstPatchRecipe::F64 { func, site_name, old_value, new_value, occurrence } => {
+                    b.patch_const_f64(func, site_name, old_value, new_value, occurrence)
+                }
+                ConstPatchRecipe::I32 { func, site_name, old_value, new_value, occurrence } => {
+                    b.patch_const_i32(func, site_name, old_value, new_value, occurrence)
+                }
+                ConstPatchRecipe::Bool { func, site_name, old_value, new_value, occurrence } => {
+                    b.patch_const_bool(func, site_name, old_value, new_value, occurrence)
+                }
+            };
+        }
+        for hk in recipe.hooks {
+            b = b.hook_text(hk.func, hk.site_name, hk.patch_at, hk.script, hk.var_space, hk.stack_needed);
+        }
+        for rs in recipe.raw_sites {
+            b = b.raw_site(rs);
+        }
+        b
+    }
+
+    /// Compile all sites, verify uniqueness, apply to an in-memory cache copy, and run full 2,935-function VM verification.
+    pub fn build(self, cache: &Cache) -> Result<BuiltMod, String> {
+        let mut sites = Vec::new();
+        for op in self.ops {
+            match op {
+                PendingOp::ConstF64 { func, site, old_v, new_v, occ } => {
+                    sites.push(build_const_f64_site(cache, &func, &site, old_v, new_v, occ)?);
+                }
+                PendingOp::ConstI32 { func, site, old_v, new_v, occ } => {
+                    sites.push(build_const_i32_site(cache, &func, &site, old_v, new_v, occ)?);
+                }
+                PendingOp::ConstBool { func, site, old_v, new_v, occ } => {
+                    sites.push(build_const_bool_site(cache, &func, &site, old_v, new_v, occ)?);
+                }
+                PendingOp::HookClosure { func, site, patch_at, build } => {
+                    let s = splice_with_closure(cache, &func, &site, patch_at, build)?;
+                    sites.extend(s);
+                }
+                PendingOp::HookText { func, site, patch_at, script, var_space, stack_needed } => {
+                    let s = splice_with_text(cache, &func, &site, patch_at, &script, var_space, stack_needed)?;
+                    sites.extend(s);
+                }
+                PendingOp::RawSite(s) => sites.push(s),
+            }
+        }
+        if self.uploads_off {
+            sites.extend(build_uploads_off_sites(cache)?);
+        }
+
+        // Apply every generated site in-memory and run full VM verification!
+        let patched = apply_sites_in_memory(&cache.bytes, &sites)?;
+        let report = verify_bytes(&patched)?;
+        if !report.verified {
+            return Err(format!(
+                "Mod '{}' FAILED VM verification ({}/{} complete, {} issues): {:?}",
+                self.name,
+                report.complete,
+                report.functions,
+                report.issues.len(),
+                &report.issues[..report.issues.len().min(5)]
+            ));
+        }
+
+        let spec = ModSpec {
+            name: self.name,
+            sites,
+            after_install: self.after_install,
+            after_uninstall: self.after_uninstall,
+        };
+        Ok(BuiltMod { spec, verification: report })
+    }
+}
+
+/// Build a unique context-anchored constant patch site around instruction at `target_pc` inside `func`.
+fn anchor_const_patch(
+    cache: &Cache,
+    f: &crate::cache::ScriptFunc,
+    target_pc: usize,
+    target_w: usize,
+    rel_byte_in_insn: usize,
+    new_bytes: &[u8],
+    site_name: &str,
+) -> Result<SiteSpec, String> {
+    // Expand context symmetrically (up to +-16 words) until pattern matches uniquely (1 hit) in the cache!
+    let code = cache.func_code(f);
+    for radius in [2usize, 4, 6, 8, 12, 16] {
+        let s_w = target_pc.saturating_sub(radius);
+        let e_w = (target_pc + target_w + radius).min(f.words);
+        let orig = code[s_w * 4..e_w * 4].to_vec();
+        if find_all(&cache.bytes, &orig).len() == 1 {
+            let mut pat = orig.clone();
+            let off = (target_pc - s_w) * 4 + rel_byte_in_insn;
+            pat[off..off + new_bytes.len()].copy_from_slice(new_bytes);
+            return Ok(SiteSpec {
+                name: site_name.to_string(),
+                original: encode_hex(&orig),
+                patched: encode_hex(&pat),
+                legacy: Vec::new(),
+                shared: false,
+                expected_count: 1,
+            });
+        }
+    }
+    Err(format!("Could not build unique context anchor for site '{site_name}'"))
+}
+
+fn build_const_f64_site(
+    cache: &Cache,
+    func_query: &str,
+    site_name: &str,
+    old_val: f64,
+    new_val: f64,
+    occurrence: usize,
+) -> Result<SiteSpec, String> {
+    let f = cache.find_function(func_query)?;
+    let code = cache.func_code(f);
+    let mut pc = 0usize;
+    let mut seen = 0usize;
+    while pc < f.words {
+        let op = code[pc * 4];
+        let w = OPCODE_WORDS[op as usize] as usize;
+        if w == 0 || pc + w > f.words { break; }
+        if (op == 0x4E || op == 0x2F) && w == 3 {
+            let v = f64::from_le_bytes(code[pc * 4 + 4..pc * 4 + 12].try_into().unwrap());
+            if (v - old_val).abs() <= 1e-9 || v.to_bits() == old_val.to_bits() {
+                if seen == occurrence {
+                    return anchor_const_patch(
+                        cache, f, pc, w, 4, &new_val.to_le_bytes(), site_name,
+                    );
+                }
+                seen += 1;
+            }
+        }
+        pc += w;
+    }
+    Err(format!("f64 constant {old_val} (occurrence {occurrence}) not found in {}", f.full_name()))
+}
+
+fn build_const_i32_site(
+    cache: &Cache,
+    func_query: &str,
+    site_name: &str,
+    old_val: i32,
+    new_val: i32,
+    occurrence: usize,
+) -> Result<SiteSpec, String> {
+    let f = cache.find_function(func_query)?;
+    let code = cache.func_code(f);
+    let mut pc = 0usize;
+    let mut seen = 0usize;
+    while pc < f.words {
+        let op = code[pc * 4];
+        let w = OPCODE_WORDS[op as usize] as usize;
+        if w == 0 || pc + w > f.words { break; }
+        if (op == 0x4D || op == 0x02) && w == 2 {
+            let v = i32::from_le_bytes(code[pc * 4 + 4..pc * 4 + 8].try_into().unwrap());
+            if v == old_val {
+                if seen == occurrence {
+                    return anchor_const_patch(
+                        cache, f, pc, w, 4, &new_val.to_le_bytes(), site_name,
+                    );
+                }
+                seen += 1;
+            }
+        }
+        pc += w;
+    }
+    Err(format!("i32 constant {old_val} (occurrence {occurrence}) not found in {}", f.full_name()))
+}
+
+fn build_const_bool_site(
+    cache: &Cache,
+    func_query: &str,
+    site_name: &str,
+    old_val: bool,
+    new_val: bool,
+    occurrence: usize,
+) -> Result<SiteSpec, String> {
+    let f = cache.find_function(func_query)?;
+    let code = cache.func_code(f);
+    let mut pc = 0usize;
+    let mut seen = 0usize;
+    let want = i32::from(old_val);
+    let repl = i32::from(new_val);
+    while pc < f.words {
+        let op = code[pc * 4];
+        let w = OPCODE_WORDS[op as usize] as usize;
+        if w == 0 || pc + w > f.words { break; }
+        if op == 0x8E && w == 2 {
+            let v = i32::from_le_bytes(code[pc * 4 + 4..pc * 4 + 8].try_into().unwrap());
+            if v == want {
+                if seen == occurrence {
+                    return anchor_const_patch(
+                        cache, f, pc, w, 4, &repl.to_le_bytes(), site_name,
+                    );
+                }
+                seen += 1;
+            }
+        }
+        pc += w;
+    }
+    Err(format!("bool constant {old_val} (occurrence {occurrence}) not found in {}", f.full_name()))
+}
+
+/// Dynamically synthesize the ref-counted `LeaderboardUpload` & `SpeedrunSubmit` fair-play guards
+/// straight from any VHOLUME cache version.
+pub fn build_uploads_off_sites(cache: &Cache) -> Result<Vec<SiteSpec>, String> {
+    let mut out = Vec::new();
+
+    // 1. LeaderboardUpload inside ::CanSubmitToLeaderboardOnCurrentMap (last 20 words = 80 bytes)
+    let lb_fn = cache.find_function("::CanSubmitToLeaderboardOnCurrentMap")?;
+    if lb_fn.words < 20 {
+        return Err("CanSubmitToLeaderboardOnCurrentMap unexpectedly short".into());
+    }
+    let lb_code = cache.func_code(lb_fn);
+    let lb_orig = lb_code[(lb_fn.words - 20) * 4..lb_fn.words * 4].to_vec();
+    let mut lb_pat = lb_orig.clone();
+    // Byte +44..+60 (16 bytes): replace ADDSiV+RDR1 with SetV1 38,0 + CpyVtoR4 38 + CpyVtoR4 38
+    let repl = decode_hex("8e002600000000005200260052002600")?;
+    lb_pat[44..60].copy_from_slice(&repl);
+    if find_all(&cache.bytes, &lb_orig).len() != 1 {
+        return Err("LeaderboardUpload anchor did not match uniquely".into());
+    }
+    out.push(SiteSpec {
+        name: "LeaderboardUpload".into(),
+        original: encode_hex(&lb_orig),
+        patched: encode_hex(&lb_pat),
+        legacy: Vec::new(),
+        shared: true,
+        expected_count: 1,
+    });
+
+    // 2. SpeedrunSubmit inside UNewVholumeGameInstance::SubmitFullRunTime (CALLSYS IsUntrusted/Flag + JLowZ +18 -> +0)
+    let sr_fn = cache.find_function("UNewVholumeGameInstance::SubmitFullRunTime")?;
+    let sr_code = cache.func_code(sr_fn);
+    let mut found_sr = None;
+    let mut pc = 0usize;
+    while pc < sr_fn.words {
+        let op = sr_code[pc * 4];
+        let w = OPCODE_WORDS[op as usize] as usize;
+        if w == 0 || pc + w > sr_fn.words { break; }
+        // Pattern: PshVPtr 0 (pc) | CALLSYS (pc+1, 3w) | JLowZ +24 (pc+4, 2w) | PshC4 2 (pc+6, 2w) | PGA (pc+8, 3w) => 11 words = 44 bytes
+        if op == 0x30
+            && pc + 11 <= sr_fn.words
+            && sr_code[(pc + 1) * 4] == 0x3D
+            && sr_code[(pc + 4) * 4] == 0xBB
+            && i32::from_le_bytes(sr_code[(pc + 5) * 4..(pc + 6) * 4].try_into().unwrap()) == 0x18
+            && sr_code[(pc + 6) * 4] == 0x02
+            && sr_code[(pc + 8) * 4] == 0x62
+        {
+            let orig = sr_code[pc * 4..(pc + 11) * 4].to_vec();
+            let mut pat = orig.clone();
+            pat[20..24].copy_from_slice(&0i32.to_le_bytes());
+            if find_all(&cache.bytes, &orig).len() == 1 {
+                found_sr = Some((orig, pat));
+                break;
+            }
+        }
+        pc += w;
+    }
+    let (sr_orig, sr_pat) = found_sr.ok_or("SpeedrunSubmit pattern not found in SubmitFullRunTime")?;
+    out.push(SiteSpec {
+        name: "SpeedrunSubmit".into(),
+        original: encode_hex(&sr_orig),
+        patched: encode_hex(&sr_pat),
+        legacy: Vec::new(),
+        shared: true,
+        expected_count: 1,
+    });
+
+    Ok(out)
+}
+
+fn splice_with_closure(
+    cache: &Cache,
+    func_query: &str,
+    site_prefix: &str,
+    patch_at: Option<usize>,
+    build: HookClosure,
+) -> Result<Vec<SiteSpec>, String> {
+    let f = cache.find_function(func_query)?;
+    let base_word = match patch_at {
+        Some(_) => f.words,
+        None => f.words.checked_sub(1).ok_or("empty function")?,
+    };
+    let mut asm = VmAsm::new(cache, base_word, f.var_space);
+    build(&mut asm)?;
+    let req_sn = asm.required_stack_needed(f.stack_needed);
+    let (injected, req_vs, _) = asm.finish()?;
+    build_splice_sites(cache, f, site_prefix, patch_at, &injected, Some(req_vs), Some(req_sn))
+}
+
+pub fn splice_with_text(
+    cache: &Cache,
+    func_query: &str,
+    site_prefix: &str,
+    patch_at: Option<usize>,
+    script: &str,
+    var_space: Option<i32>,
+    stack_needed: Option<i32>,
+) -> Result<Vec<SiteSpec>, String> {
+    let f = cache.find_function(func_query)?;
+    let base_word = match patch_at {
+        Some(_) => f.words,
+        None => f.words.checked_sub(1).ok_or("empty function")?,
+    };
+    let mut asm = VmAsm::new(cache, base_word, f.var_space);
+    asm.emit_text(script)?;
+    let (injected, _, _) = asm.finish()?;
+    build_splice_sites(cache, f, site_prefix, patch_at, &injected, var_space, stack_needed)
+}
+
+fn build_splice_sites(
+    cache: &Cache,
+    f: &crate::cache::ScriptFunc,
+    site_prefix: &str,
+    patch_at: Option<usize>,
+    injected: &[u8],
+    var_space: Option<i32>,
+    stack_needed: Option<i32>,
+) -> Result<Vec<SiteSpec>, String> {
+    let code = cache.func_code(f);
+    let head_len = 20usize.min(4 + f.words * 4);
+    let head_orig = cache.bytes[f.count_pos..f.count_pos + head_len].to_vec();
+
+    let (tail_start_w, head_pat, hook_site) = if let Some(hook_w) = patch_at {
+        if hook_w >= f.words {
+            return Err(format!("patch_at word {hook_w} >= function words {}", f.words));
+        }
+        let inj_words = injected.len() / 4;
+        let new_total_words = f.words + inj_words;
+        let mut hp = head_orig.clone();
+        hp[0..4].copy_from_slice(&(new_total_words as i32).to_le_bytes());
+
+        let mut cur = hook_w;
+        while cur < f.words && cur - hook_w < 2 {
+            let w = OPCODE_WORDS[code[cur * 4] as usize] as usize;
+            if w == 0 { return Err(format!("invalid opcode at hook word {cur}")); }
+            cur += w;
+        }
+        let span_words = cur - hook_w;
+        let ctx_start = hook_w.saturating_sub(2);
+        let mut aligned_start = 0usize;
+        let mut p = 0usize;
+        while p < f.words {
+            if p <= ctx_start { aligned_start = p; }
+            let w = OPCODE_WORDS[code[p * 4] as usize] as usize;
+            if p >= ctx_start { break; }
+            p += w;
+        }
+        let ctx_end = (cur + 2).min(f.words);
+        let h_orig = code[aligned_start * 4..ctx_end * 4].to_vec();
+        let mut h_pat = h_orig.clone();
+        let rel_jmp = (f.words as isize - (hook_w + 2) as isize) as i32;
+        let mut jmp_bytes = vec![0x0B, 0x00, 0x00, 0x00];
+        jmp_bytes.extend_from_slice(&rel_jmp.to_le_bytes());
+        for _ in 2..span_words {
+            jmp_bytes.extend_from_slice(&[0x3F, 0x00, 0x00, 0x00]);
+        }
+        let rel_byte = (hook_w - aligned_start) * 4;
+        h_pat[rel_byte..rel_byte + span_words * 4].copy_from_slice(&jmp_bytes);
+        if find_all(&cache.bytes, &h_orig).len() != 1 {
+            return Err(format!("{site_prefix}Hook did not match uniquely in cache"));
+        }
+        let hs = SiteSpec {
+            name: format!("{site_prefix}Hook"),
+            original: encode_hex(&h_orig),
+            patched: encode_hex(&h_pat),
+            legacy: Vec::new(),
+            shared: false,
+            expected_count: 1,
+        };
+        (f.words, hp, Some(hs))
+    } else {
+        let ret_w = f.words - 1;
+        if code[ret_w * 4] != 0x0A {
+            return Err(format!("{} does not end with RET at word {ret_w}; use patch_at", f.full_name()));
+        }
+        let new_total_words = ret_w + injected.len() / 4;
+        let mut hp = head_orig.clone();
+        hp[0..4].copy_from_slice(&(new_total_words as i32).to_le_bytes());
+        (ret_w, hp, None)
+    };
+
+    let body_anchor_w = tail_start_w.saturating_sub(2);
+    let body_start = f.code_pos + body_anchor_w * 4;
+    let body_end = f.fid_pos + 4;
+    let body_orig = cache.bytes[body_start..body_end].to_vec();
+
+    let prefix_len = (f.code_pos + tail_start_w * 4) - body_start;
+    let meta_start = f.code_pos + f.words * 4;
+    let mut meta_tail = cache.bytes[meta_start..body_end].to_vec();
+    if let Some(vs) = var_space {
+        let rel_vs = f.vs_pos - meta_start;
+        meta_tail[rel_vs..rel_vs + 4].copy_from_slice(&vs.to_le_bytes());
+    }
+    if let Some(sn) = stack_needed {
+        let rel_sn = f.sn_pos - meta_start;
+        meta_tail[rel_sn..rel_sn + 4].copy_from_slice(&sn.to_le_bytes());
+    }
+    let mut body_pat = Vec::with_capacity(prefix_len + injected.len() + meta_tail.len());
+    body_pat.extend_from_slice(&body_orig[..prefix_len]);
+    body_pat.extend_from_slice(injected);
+    body_pat.extend_from_slice(&meta_tail);
+
+    if head_pat == head_orig && body_pat == body_orig && hook_site.is_none() {
+        return Err(format!("{site_prefix} splice produces no bytecode change"));
+    }
+    if head_pat != head_orig && find_all(&cache.bytes, &head_orig).len() != 1 {
+        return Err(format!("{site_prefix}Head did not match uniquely in cache"));
+    }
+    if find_all(&cache.bytes, &body_orig).len() != 1 {
+        return Err(format!("{site_prefix}Body did not match uniquely in cache"));
+    }
+
+    let mut sites = Vec::new();
+    if head_pat != head_orig {
+        sites.push(SiteSpec {
+            name: format!("{site_prefix}Head"),
+            original: encode_hex(&head_orig),
+            patched: encode_hex(&head_pat),
+            legacy: Vec::new(),
+            shared: false,
+            expected_count: 1,
+        });
+    }
+    if let Some(hs) = hook_site {
+        sites.push(hs);
+    }
+    sites.push(SiteSpec {
+        name: format!("{site_prefix}Body"),
+        original: encode_hex(&body_orig),
+        patched: encode_hex(&body_pat),
+        legacy: Vec::new(),
+        shared: false,
+        expected_count: 1,
+    });
+    Ok(sites)
+}
+
+pub fn apply_sites_in_memory(bytes: &[u8], sites: &[SiteSpec]) -> Result<Vec<u8>, String> {
+    let mut edits: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+    for s in sites {
+        let orig = decode_hex(&s.original)?;
+        let pat = decode_hex(&s.patched)?;
+        let orig_hits = find_all(bytes, &orig);
+        let pat_hits = find_all(bytes, &pat);
+        if orig_hits.len() + pat_hits.len() != s.expected_count {
+            return Err(format!(
+                "Site '{}': expected {} match(es), found {} orig / {} patched",
+                s.name, s.expected_count, orig_hits.len(), pat_hits.len()
+            ));
+        }
+        for off in orig_hits {
+            edits.push((off, orig.len(), pat.clone()));
+        }
+    }
+    edits.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut out = bytes.to_vec();
+    for (off, old_len, new_b) in edits {
+        if new_b.len() == old_len {
+            out[off..off + old_len].copy_from_slice(&new_b);
+        } else {
+            let mut next = Vec::with_capacity(out.len() - old_len + new_b.len());
+            next.extend_from_slice(&out[..off]);
+            next.extend_from_slice(&new_b);
+            next.extend_from_slice(&out[off + old_len..]);
+            out = next;
+        }
+    }
+    Ok(out)
+}
+
+/// Reverse a slice of `SiteSpec` patches in memory (restoring `original` bytes from `patched` or `legacy`).
+pub fn revert_sites_in_memory(bytes: &[u8], sites: &[SiteSpec]) -> Result<Vec<u8>, String> {
+    let mut edits: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+    for s in sites {
+        let orig = decode_hex(&s.original)?;
+        let pat = decode_hex(&s.patched)?;
+        let orig_hits = find_all(bytes, &orig);
+        let pat_hits = find_all(bytes, &pat);
+        let mut leg_hits: Vec<(usize, usize)> = Vec::new();
+        for leg_hex in &s.legacy {
+            if let Ok(leg_b) = decode_hex(leg_hex) {
+                for off in find_all(bytes, &leg_b) {
+                    leg_hits.push((off, leg_b.len()));
+                }
+            }
+        }
+        if orig_hits.len() + pat_hits.len() + leg_hits.len() != s.expected_count {
+            return Err(format!(
+                "Revert site '{}': expected {} match(es), found {} orig / {} patched / {} legacy",
+                s.name, s.expected_count, orig_hits.len(), pat_hits.len(), leg_hits.len()
+            ));
+        }
+        for off in pat_hits {
+            edits.push((off, pat.len(), orig.clone()));
+        }
+        for (off, len) in leg_hits {
+            edits.push((off, len, orig.clone()));
+        }
+    }
+    edits.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut out = bytes.to_vec();
+    for (off, old_len, new_b) in edits {
+        if new_b.len() == old_len {
+            out[off..off + old_len].copy_from_slice(&new_b);
+        } else {
+            let mut next = Vec::with_capacity(out.len() - old_len + new_b.len());
+            next.extend_from_slice(&out[..off]);
+            next.extend_from_slice(&new_b);
+            next.extend_from_slice(&out[off + old_len..]);
+            out = next;
+        }
+    }
+    Ok(out)
+}
+
+pub fn check_mod_overlaps_against_map(
+    vanilla: &Cache,
+    spec: &ModSpec,
+    catalog: &BTreeMap<String, ModSpec>,
+) -> Vec<String> {
+    let mut my_spans = Vec::new();
+    for s in &spec.sites {
+        if let Ok(orig) = decode_hex(&s.original) {
+            for off in find_all(&vanilla.bytes, &orig) {
+                my_spans.push((off, off + orig.len(), s.name.as_str(), s.shared));
+            }
+        }
+    }
+    let mut conflicts = Vec::new();
+    for (other_name, other) in catalog {
+        if other_name == &spec.name {
+            continue;
+        }
+        for os in &other.sites {
+            if let Ok(o_orig) = decode_hex(&os.original) {
+                for o_off in find_all(&vanilla.bytes, &o_orig) {
+                    let o_end = o_off + o_orig.len();
+                    for &(m_off, m_end, m_site, m_shared) in &my_spans {
+                        if m_off < o_end && o_off < m_end && !(m_shared && os.shared) {
+                            conflicts.push(format!(
+                                "{}.{m_site} [0x{m_off:X}..0x{m_end:X}] <-> {other_name}.{} [0x{o_off:X}..0x{o_end:X}]",
+                                spec.name, os.name
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    conflicts
+}
+
+pub fn diff_caches(old: &Cache, new: &Cache) -> Value {
+    let ptr_map = old.build_bijection(new);
+    let mut changed_funcs = Vec::new();
+    let mut shifted_props: BTreeMap<i32, HashSet<i32>> = BTreeMap::new();
+    for (fo, fn_) in old.funcs.iter().zip(&new.funcs) {
+        if fo.name != fn_.name || fo.owner != fn_.owner {
+            break;
+        }
+        if fo.words != fn_.words {
+            changed_funcs.push(json!({
+                "function": fo.full_name(),
+                "old_words": fo.words,
+                "new_words": fn_.words,
+                "delta_words": fn_.words as isize - fo.words as isize,
+            }));
+            continue;
+        }
+        let bo = old.func_code(fo);
+        let bn = new.func_code(fn_);
+        if bo == bn { continue; }
+        let mut pc = 0usize;
+        while pc < fo.words {
+            let op = bo[pc * 4];
+            let w = OPCODE_WORDS[op as usize] as usize;
+            if (op == 0x4F || op == 0xB2) && bo[pc * 4..(pc + w) * 4] != bn[pc * 4..(pc + w) * 4] {
+                let o1 = u16::from_le_bytes([bo[pc * 4 + 2], bo[pc * 4 + 3]]) as i32;
+                let o2 = u16::from_le_bytes([bn[pc * 4 + 2], bn[pc * 4 + 3]]) as i32;
+                let tid = i32::from_le_bytes(bo[pc * 4 + 4..pc * 4 + 8].try_into().unwrap());
+                if o1 != o2 {
+                    shifted_props.entry(tid).or_default().insert(o2 - o1);
+                }
+            }
+            pc += w;
+        }
+    }
+    let shifted: Vec<Value> = shifted_props
+        .into_iter()
+        .map(|(tid, deltas)| {
+            let mut dv: Vec<i32> = deltas.into_iter().collect();
+            dv.sort();
+            json!({
+                "tid_hex": format!("0x{:08X}", tid as u32),
+                "class": new.syms.tname_by_tid.get(&tid).cloned().unwrap_or_default(),
+                "byte_deltas": dv,
+            })
+        })
+        .collect();
+    json!({
+        "old_size": old.bytes.len(),
+        "new_size": new.bytes.len(),
+        "old_functions": old.funcs.len(),
+        "new_functions": new.funcs.len(),
+        "mapped_pointers": ptr_map.len(),
+        "changed_word_functions": changed_funcs,
+        "shifted_property_classes": shifted,
+    })
+}
+
+fn translate_u64s(buf: &[u8], ptr_map: &HashMap<u64, u64>, align: usize) -> Vec<u8> {
+    let mut out = buf.to_vec();
+    let mut i = 0usize;
+    while i + 8 <= out.len() {
+        let v = u64::from_le_bytes(out[i..i + 8].try_into().unwrap());
+        if let Some(&nv) = ptr_map.get(&v) {
+            out[i..i + 8].copy_from_slice(&nv.to_le_bytes());
+            i += 8;
+        } else {
+            i += align;
+        }
+    }
+    out
+}
+
+/// Automatically port a JSON mod catalog from an older game cache to a newer game cache.
+pub fn port_catalog(
+    old: &Cache,
+    new: &Cache,
+    catalog_path: impl AsRef<Path>,
+    out_path: Option<&Path>,
+) -> Result<Value, String> {
+    let ptr_map = old.build_bijection(new);
+    let raw = fs::read_to_string(catalog_path.as_ref()).map_err(|e| format!("read catalog: {e}"))?;
+    let mut catalog: BTreeMap<String, ModSpec> =
+        serde_json::from_str(&raw).map_err(|e| format!("parse catalog: {e}"))?;
+
+    let mut ported = 0usize;
+    let mut kept = 0usize;
+    let mut failed: Vec<String> = Vec::new();
+
+    for (mname, mspec) in &mut catalog {
+        for s in &mut mspec.sites {
+            let orig = decode_hex(&s.original)?;
+            let pat = decode_hex(&s.patched)?;
+            let exp = s.expected_count;
+            s.legacy.clear();
+
+            if orig.len() == pat.len() && find_all(&new.bytes, &orig).len() == exp {
+                s.patched = encode_hex(&translate_u64s(&pat, &ptr_map, 4));
+                kept += 1;
+                continue;
+            }
+            let oh = find_all(&old.bytes, &orig);
+            if oh.len() != exp {
+                failed.push(format!("{mname}.{}: old_hits={} != exp={exp}", s.name, oh.len()));
+                continue;
+            }
+            if oh[0] == old.func_refs_pos {
+                let n_orig = new.bytes[new.func_refs_pos..new.func_refs_pos + orig.len()].to_vec();
+                let n_pat = translate_u64s(&pat, &ptr_map, 1);
+                if find_all(&new.bytes, &n_orig).len() == exp {
+                    s.original = encode_hex(&n_orig);
+                    s.patched = encode_hex(&n_pat);
+                    ported += 1;
+                } else { failed.push(format!("{mname}.{}: FuncRefTable mismatch", s.name)); }
+                continue;
+            }
+            if oh[0] == old.func_ids_pos {
+                let n_orig = new.bytes[new.func_ids_pos..new.func_ids_pos + orig.len()].to_vec();
+                let mut n_pat = pat[..pat.len() - 8].to_vec();
+                n_pat.extend_from_slice(&n_orig[n_orig.len() - 8..]);
+                if find_all(&new.bytes, &n_orig).len() == exp {
+                    s.original = encode_hex(&n_orig);
+                    s.patched = encode_hex(&n_pat);
+                    ported += 1;
+                } else { failed.push(format!("{mname}.{}: FuncIdTable mismatch", s.name)); }
+                continue;
+            }
+            if oh[0] == old.prop_refs_pos {
+                let n_orig = new.bytes[new.prop_refs_pos..new.prop_refs_pos + orig.len()].to_vec();
+                let cnt = u32::from_le_bytes(n_orig[0..4].try_into().unwrap());
+                let mut n_pat = (cnt + 1).to_le_bytes().to_vec();
+                n_pat.extend_from_slice(&pat[4..]);
+                if find_all(&new.bytes, &n_orig).len() == exp {
+                    s.original = encode_hex(&n_orig);
+                    s.patched = encode_hex(&n_pat);
+                    ported += 1;
+                } else { failed.push(format!("{mname}.{}: PropRefTable mismatch", s.name)); }
+                continue;
+            }
+            if oh[0] >= old.global_refs_pos && oh[0] < old.static_names_pos {
+                let n_orig = translate_u64s(&orig, &ptr_map, 1);
+                let n_pat = translate_u64s(&pat, &ptr_map, 1);
+                if find_all(&new.bytes, &n_orig).len() == exp {
+                    s.original = encode_hex(&n_orig);
+                    s.patched = encode_hex(&n_pat);
+                    ported += 1;
+                } else { failed.push(format!("{mname}.{}: GlobalRef mismatch", s.name)); }
+                continue;
+            }
+            let Some(fi) = old.funcs.iter().position(|f| f.rec_start <= oh[0] && oh[0] < f.rec_end) else {
+                failed.push(format!("{mname}.{}: outside function records", s.name));
+                continue;
+            };
+            let fo = &old.funcs[fi];
+            let Some(fn_) = new.funcs.get(fi) else {
+                failed.push(format!("{mname}.{}: function missing in new cache", s.name));
+                continue;
+            };
+            let rel = oh[0] as isize - fo.code_pos as isize;
+            let delta_bytes = (fn_.words as isize - fo.words as isize) * 4;
+            let n_pos = if fo.words == fn_.words {
+                (fn_.code_pos as isize + rel) as usize
+            } else {
+                let c1 = (fn_.code_pos as isize + rel + delta_bytes) as usize;
+                let c0 = (fn_.code_pos as isize + rel) as usize;
+                let score = |off: usize| -> usize {
+                    new.bytes.get(off..off + orig.len())
+                        .map(|b| b.iter().zip(&orig).filter(|(x, y)| x == y).count())
+                        .unwrap_or(0)
+                };
+                if score(c1) >= score(c0) { c1 } else { c0 }
+            };
+            if n_pos + orig.len() > new.bytes.len() {
+                failed.push(format!("{mname}.{}: out of bounds", s.name));
+                continue;
+            }
+            let n_orig = new.bytes[n_pos..n_pos + orig.len()].to_vec();
+            let n_pat = if pat.len() > orig.len() {
+                let mut np = translate_u64s(&pat, &ptr_map, 4);
+                let fid_rel = fo.fid_pos as isize - oh[0] as isize;
+                if fid_rel == (orig.len() as isize - 4) && np.len() >= 4 {
+                    let tail = np.len() - 4;
+                    np[tail..].copy_from_slice(&fn_.id.to_le_bytes());
+                }
+                np
+            } else {
+                let patch_mask: Vec<usize> = (0..orig.len()).filter(|&i| orig[i] != pat[i]).collect();
+                let reloc_mask: HashSet<usize> = (0..orig.len()).filter(|&i| orig[i] != n_orig[i]).collect();
+                if !patch_mask.iter().any(|i| reloc_mask.contains(i)) {
+                    let mut np = n_orig.clone();
+                    for i in patch_mask { np[i] = pat[i]; }
+                    translate_u64s(&np, &ptr_map, 4)
+                } else {
+                    translate_u64s(&pat, &ptr_map, 4)
+                }
+            };
+            if find_all(&new.bytes, &n_orig).len() != exp {
+                failed.push(format!("{mname}.{}: ported original hits != {exp}", s.name));
+                continue;
+            }
+            s.original = encode_hex(&n_orig);
+            s.patched = encode_hex(&n_pat);
+            ported += 1;
+        }
+    }
+
+    if let Some(op) = out_path {
+        if failed.is_empty() {
+            let out = serde_json::to_string_pretty(&catalog).map_err(|e| e.to_string())? + "\n";
+            fs::write(op, out).map_err(|e| format!("write {}: {e}", op.display()))?;
+        }
+    }
+
+    Ok(json!({
+        "mods": catalog.len(),
+        "sites_kept": kept,
+        "sites_ported": ported,
+        "sites_failed": failed.len(),
+        "failures": failed,
+        "wrote_output": failed.is_empty() && out_path.is_some(),
+    }))
+}

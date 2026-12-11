@@ -1,0 +1,30 @@
+{
+  "$schema": "../schema/vmod.schema.json",
+  "schema_version": 1,
+  "id": "example-constant-patch",
+  "name": "ExampleConstantPatch",
+  "version": "0.1.0",
+  "author": "your-name",
+  "description": "Starter template demonstrating how to patch a single numeric constant inside an AngelScript function.",
+  "uploads_off": true,
+  "recipe": {
+    "name": "ExampleConstantPatch",
+    "uploads_off": true,
+    "const_patches": [
+      {
+        "kind": "f64",
+        "func": "ANewParkourCharacter::ComputeCanJumpWithCoyote",
+        "site_name": "ExampleValue",
+        "old_value": 0.33,
+        "new_value": 0.34,
+        "occurrence": 0
+      }
+    ],
+    "after_install": [
+      "ExampleConstantPatch installed (uploads disabled by default)"
+    ],
+    "after_uninstall": [
+      "ExampleConstantPatch removed"
+    ]
+  }
+}

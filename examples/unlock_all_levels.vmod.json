@@ -1,0 +1,40 @@
+{
+  "$schema": "../schema/vmod.schema.json",
+  "schema_version": 1,
+  "id": "unlock-all-levels",
+  "name": "UnlockAllLevels",
+  "version": "1.0.0",
+  "author": "appdoze",
+  "description": "Full working example mod: unlocks all A-side and B-side levels locally without touching your save file (uploads disabled for fair play).",
+  "uploads_off": true,
+  "recipe": {
+    "name": "UnlockAllLevels",
+    "uploads_off": true,
+    "hooks": [
+      {
+        "func": "UMapList::IsMainUnlocked",
+        "site_name": "UnlockMain",
+        "patch_at": 0,
+        "script": "SetV1 1, 1\nCpyVtoR4 1\nRET 6"
+      },
+      {
+        "func": "UMapList::IsSecondaryUnlocked",
+        "site_name": "UnlockSecondary",
+        "patch_at": 0,
+        "script": "SetV1 1, 1\nCpyVtoR4 1\nRET 6"
+      },
+      {
+        "func": "UMapList::ShouldShowBSideTab",
+        "site_name": "ShowBSideTab",
+        "patch_at": 0,
+        "script": "SetV1 1, 1\nCpyVtoR4 1\nRET 5"
+      }
+    ],
+    "after_install": [
+      "UnlockAllLevels active: all A-side and B-side levels unlocked without modifying your save file (leaderboard & speedrun uploads disabled)."
+    ],
+    "after_uninstall": [
+      "UnlockAllLevels removed."
+    ]
+  }
+}

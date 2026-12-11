@@ -254,6 +254,48 @@ fn test_declarative_json_recipe_and_vmod_manager_lifecycle() {
 }
 
 #[test]
+fn test_unlock_all_levels_example_vmod_full_lifecycle() {
+    let Some(cache_path) = find_local_clean_cache() else {
+        return;
+    };
+    let clean_bytes = fs::read(&cache_path).expect("read clean cache");
+    let pkg = VmodPackage::load("examples/unlock_all_levels.vmod.json")
+        .expect("load examples/unlock_all_levels.vmod.json");
+
+    let root = env::temp_dir().join("vholume_sdk_unlock_all_example_test");
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).expect("mkdir test root");
+
+    let fake_live = root.join("PrecompiledScript.Cache");
+    let fake_backup = root.join("PrecompiledScript.Cache.vanilla.bak");
+    let state_dir = root.join("state");
+    fs::write(&fake_live, &clean_bytes).expect("seed fake live cache");
+
+    let mgr = ModManager::new(fake_live.clone(), fake_backup, state_dir);
+    let inst = mgr.install(&pkg).expect("install UnlockAllLevels example");
+    assert!(inst.backup_created);
+    assert!(inst.uploads_off);
+    assert!(inst.verification.verified);
+    assert_eq!(inst.verification.issues.len(), 0);
+    // 3 functions * (HeadHook + Body) + 2 shared UploadsOff sites = 8 sites
+    assert_eq!(inst.sites_applied, 8);
+
+    let uninst = mgr
+        .uninstall("unlock-all-levels")
+        .expect("uninstall UnlockAllLevels example");
+    assert_eq!(uninst.remaining_mods, 0);
+    assert!(!uninst.uploads_still_disabled);
+    assert!(uninst.verification.verified);
+    assert_eq!(
+        fs::read(&fake_live).expect("read restored"),
+        clean_bytes,
+        "uninstalling UnlockAllLevels must restore exact vanilla bytes"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn test_diff_builds_when_old_cache_env_set() {
     let Some(new_path) = find_local_clean_cache() else {
         return;

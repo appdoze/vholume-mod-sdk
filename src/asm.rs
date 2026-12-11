@@ -197,6 +197,7 @@ impl<'a> VmAsm<'a> {
     pub fn set_v1(&mut self, slot: u16, val: u8) -> &mut Self { self.emit_w2(0x8E, slot, val as i32) }
     pub fn set_v4(&mut self, slot: u16, val: i32) -> &mut Self { self.emit_w2(0x4D, slot, val) }
     pub fn set_v8(&mut self, slot: u16, val: f64) -> &mut Self { self.emit_w3(0x4E, slot, val.to_bits()) }
+    pub fn cpy_v_to_r4(&mut self, slot: u16) -> &mut Self { self.emit_w1(0x52, slot) }
     pub fn cpy_r_to_v4(&mut self, slot: u16) -> &mut Self { self.emit_w1(0x55, slot) }
     pub fn cpy_r_to_v8(&mut self, slot: u16) -> &mut Self { self.emit_w1(0x56, slot) }
     pub fn cmp_v1(&mut self, slot: u16) -> &mut Self { self.emit_w1(0xD1, slot) }

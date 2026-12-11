@@ -671,66 +671,23 @@ fn build_splice_sites(
     stack_needed: Option<i32>,
 ) -> Result<Vec<SiteSpec>, String> {
     let code = cache.func_code(f);
-    let head_len = 20usize.min(4 + f.words * 4);
-    let head_orig = cache.bytes[f.count_pos..f.count_pos + head_len].to_vec();
-
-    let (tail_start_w, head_pat, hook_site) = if let Some(hook_w) = patch_at {
-        if hook_w >= f.words {
-            return Err(format!("patch_at word {hook_w} >= function words {}", f.words));
+    let tail_start_w = match patch_at {
+        Some(hook_w) => {
+            if hook_w >= f.words {
+                return Err(format!("patch_at word {hook_w} >= function words {}", f.words));
+            }
+            f.words
         }
-        let inj_words = injected.len() / 4;
-        let new_total_words = f.words + inj_words;
-        let mut hp = head_orig.clone();
-        hp[0..4].copy_from_slice(&(new_total_words as i32).to_le_bytes());
-
-        let mut cur = hook_w;
-        while cur < f.words && cur - hook_w < 2 {
-            let w = OPCODE_WORDS[code[cur * 4] as usize] as usize;
-            if w == 0 { return Err(format!("invalid opcode at hook word {cur}")); }
-            cur += w;
+        None => {
+            let ret_w = f.words.checked_sub(1).ok_or("empty function")?;
+            if code[ret_w * 4] != 0x0A {
+                return Err(format!(
+                    "{} does not end with RET at word {ret_w}; use patch_at",
+                    f.full_name()
+                ));
+            }
+            ret_w
         }
-        let span_words = cur - hook_w;
-        let ctx_start = hook_w.saturating_sub(2);
-        let mut aligned_start = 0usize;
-        let mut p = 0usize;
-        while p < f.words {
-            if p <= ctx_start { aligned_start = p; }
-            let w = OPCODE_WORDS[code[p * 4] as usize] as usize;
-            if p >= ctx_start { break; }
-            p += w;
-        }
-        let ctx_end = (cur + 2).min(f.words);
-        let h_orig = code[aligned_start * 4..ctx_end * 4].to_vec();
-        let mut h_pat = h_orig.clone();
-        let rel_jmp = (f.words as isize - (hook_w + 2) as isize) as i32;
-        let mut jmp_bytes = vec![0x0B, 0x00, 0x00, 0x00];
-        jmp_bytes.extend_from_slice(&rel_jmp.to_le_bytes());
-        for _ in 2..span_words {
-            jmp_bytes.extend_from_slice(&[0x3F, 0x00, 0x00, 0x00]);
-        }
-        let rel_byte = (hook_w - aligned_start) * 4;
-        h_pat[rel_byte..rel_byte + span_words * 4].copy_from_slice(&jmp_bytes);
-        if find_all(&cache.bytes, &h_orig).len() != 1 {
-            return Err(format!("{site_prefix}Hook did not match uniquely in cache"));
-        }
-        let hs = SiteSpec {
-            name: format!("{site_prefix}Hook"),
-            original: encode_hex(&h_orig),
-            patched: encode_hex(&h_pat),
-            legacy: Vec::new(),
-            shared: false,
-            expected_count: 1,
-        };
-        (f.words, hp, Some(hs))
-    } else {
-        let ret_w = f.words - 1;
-        if code[ret_w * 4] != 0x0A {
-            return Err(format!("{} does not end with RET at word {ret_w}; use patch_at", f.full_name()));
-        }
-        let new_total_words = ret_w + injected.len() / 4;
-        let mut hp = head_orig.clone();
-        hp[0..4].copy_from_slice(&(new_total_words as i32).to_le_bytes());
-        (ret_w, hp, None)
     };
 
     let body_anchor_w = tail_start_w.saturating_sub(2);
@@ -754,29 +711,136 @@ fn build_splice_sites(
     body_pat.extend_from_slice(injected);
     body_pat.extend_from_slice(&meta_tail);
 
-    if head_pat == head_orig && body_pat == body_orig && hook_site.is_none() {
-        return Err(format!("{site_prefix} splice produces no bytecode change"));
+    let max_head_end = body_start;
+    let mut head_len = 20usize.min(max_head_end.saturating_sub(f.count_pos));
+    while head_len < max_head_end.saturating_sub(f.count_pos)
+        && find_all(&cache.bytes, &cache.bytes[f.count_pos..f.count_pos + head_len]).len() > 1
+    {
+        head_len = (head_len + 8).min(max_head_end.saturating_sub(f.count_pos));
     }
-    if head_pat != head_orig && find_all(&cache.bytes, &head_orig).len() != 1 {
-        return Err(format!("{site_prefix}Head did not match uniquely in cache"));
+    let head_orig = cache.bytes[f.count_pos..f.count_pos + head_len].to_vec();
+
+    let mut sites = Vec::new();
+
+    if let Some(hook_w) = patch_at {
+        let inj_words = injected.len() / 4;
+        let new_total_words = f.words + inj_words;
+
+        let mut cur = hook_w;
+        while cur < f.words && cur - hook_w < 2 {
+            let w = OPCODE_WORDS[code[cur * 4] as usize] as usize;
+            if w == 0 {
+                return Err(format!("invalid opcode at hook word {cur}"));
+            }
+            cur += w;
+        }
+        let span_words = cur - hook_w;
+        let ctx_start = hook_w.saturating_sub(2);
+        let mut aligned_start = 0usize;
+        let mut p = 0usize;
+        while p < f.words {
+            if p <= ctx_start {
+                aligned_start = p;
+            }
+            let w = OPCODE_WORDS[code[p * 4] as usize] as usize;
+            if p >= ctx_start {
+                break;
+            }
+            p += w;
+        }
+
+        let rel_jmp = (f.words as isize - (hook_w + 2) as isize) as i32;
+        let mut jmp_bytes = vec![0x0B, 0x00, 0x00, 0x00];
+        jmp_bytes.extend_from_slice(&rel_jmp.to_le_bytes());
+        for _ in 2..span_words {
+            jmp_bytes.extend_from_slice(&[0x3F, 0x00, 0x00, 0x00]);
+        }
+
+        // If hook anchor overlaps the function's count header, merge Head + Hook into one clean site
+        if f.code_pos + aligned_start * 4 < f.count_pos + head_len {
+            let mut ctx_end = (cur + 2).max(4).min(body_anchor_w);
+            let mut hh_orig = cache.bytes[f.count_pos..f.code_pos + ctx_end * 4].to_vec();
+            while ctx_end < body_anchor_w && find_all(&cache.bytes, &hh_orig).len() > 1 {
+                ctx_end = (ctx_end + 4).min(body_anchor_w);
+                hh_orig = cache.bytes[f.count_pos..f.code_pos + ctx_end * 4].to_vec();
+            }
+            if find_all(&cache.bytes, &hh_orig).len() != 1 {
+                return Err(format!("{site_prefix}HeadHook did not match uniquely in cache"));
+            }
+            let mut hh_pat = hh_orig.clone();
+            hh_pat[0..4].copy_from_slice(&(new_total_words as i32).to_le_bytes());
+            let rel_byte = 4 + hook_w * 4;
+            hh_pat[rel_byte..rel_byte + span_words * 4].copy_from_slice(&jmp_bytes);
+            sites.push(SiteSpec {
+                name: format!("{site_prefix}HeadHook"),
+                original: encode_hex(&hh_orig),
+                patched: encode_hex(&hh_pat),
+                legacy: Vec::new(),
+                shared: false,
+                expected_count: 1,
+            });
+        } else {
+            let mut hp = head_orig.clone();
+            hp[0..4].copy_from_slice(&(new_total_words as i32).to_le_bytes());
+            if hp != head_orig {
+                if find_all(&cache.bytes, &head_orig).len() != 1 {
+                    return Err(format!("{site_prefix}Head did not match uniquely in cache"));
+                }
+                sites.push(SiteSpec {
+                    name: format!("{site_prefix}Head"),
+                    original: encode_hex(&head_orig),
+                    patched: encode_hex(&hp),
+                    legacy: Vec::new(),
+                    shared: false,
+                    expected_count: 1,
+                });
+            }
+
+            let mut ctx_end = (cur + 2).min(body_anchor_w);
+            let mut h_orig = code[aligned_start * 4..ctx_end * 4].to_vec();
+            while ctx_end < body_anchor_w && find_all(&cache.bytes, &h_orig).len() > 1 {
+                ctx_end = (ctx_end + 4).min(body_anchor_w);
+                h_orig = code[aligned_start * 4..ctx_end * 4].to_vec();
+            }
+            if find_all(&cache.bytes, &h_orig).len() != 1 {
+                return Err(format!("{site_prefix}Hook did not match uniquely in cache"));
+            }
+            let mut h_pat = h_orig.clone();
+            let rel_byte = (hook_w - aligned_start) * 4;
+            h_pat[rel_byte..rel_byte + span_words * 4].copy_from_slice(&jmp_bytes);
+            sites.push(SiteSpec {
+                name: format!("{site_prefix}Hook"),
+                original: encode_hex(&h_orig),
+                patched: encode_hex(&h_pat),
+                legacy: Vec::new(),
+                shared: false,
+                expected_count: 1,
+            });
+        }
+    } else {
+        let new_total_words = tail_start_w + injected.len() / 4;
+        let mut hp = head_orig.clone();
+        hp[0..4].copy_from_slice(&(new_total_words as i32).to_le_bytes());
+        if hp != head_orig {
+            if find_all(&cache.bytes, &head_orig).len() != 1 {
+                return Err(format!("{site_prefix}Head did not match uniquely in cache"));
+            }
+            sites.push(SiteSpec {
+                name: format!("{site_prefix}Head"),
+                original: encode_hex(&head_orig),
+                patched: encode_hex(&hp),
+                legacy: Vec::new(),
+                shared: false,
+                expected_count: 1,
+            });
+        }
+    }
+
+    if sites.is_empty() && body_pat == body_orig {
+        return Err(format!("{site_prefix} splice produces no bytecode change"));
     }
     if find_all(&cache.bytes, &body_orig).len() != 1 {
         return Err(format!("{site_prefix}Body did not match uniquely in cache"));
-    }
-
-    let mut sites = Vec::new();
-    if head_pat != head_orig {
-        sites.push(SiteSpec {
-            name: format!("{site_prefix}Head"),
-            original: encode_hex(&head_orig),
-            patched: encode_hex(&head_pat),
-            legacy: Vec::new(),
-            shared: false,
-            expected_count: 1,
-        });
-    }
-    if let Some(hs) = hook_site {
-        sites.push(hs);
     }
     sites.push(SiteSpec {
         name: format!("{site_prefix}Body"),
@@ -789,13 +853,32 @@ fn build_splice_sites(
     Ok(sites)
 }
 
+fn locate_site_matches(bytes: &[u8], orig: &[u8], pat: &[u8]) -> (Vec<usize>, Vec<usize>) {
+    let raw_orig = find_all(bytes, orig);
+    let raw_pat = find_all(bytes, pat);
+    if pat.len() > orig.len() {
+        let filtered_orig = raw_orig
+            .into_iter()
+            .filter(|&o| !raw_pat.iter().any(|&p| o >= p && o + orig.len() <= p + pat.len()))
+            .collect();
+        (filtered_orig, raw_pat)
+    } else if orig.len() > pat.len() {
+        let filtered_pat = raw_pat
+            .into_iter()
+            .filter(|&p| !raw_orig.iter().any(|&o| p >= o && p + pat.len() <= o + orig.len()))
+            .collect();
+        (raw_orig, filtered_pat)
+    } else {
+        (raw_orig, raw_pat)
+    }
+}
+
 pub fn apply_sites_in_memory(bytes: &[u8], sites: &[SiteSpec]) -> Result<Vec<u8>, String> {
     let mut edits: Vec<(usize, usize, Vec<u8>)> = Vec::new();
     for s in sites {
         let orig = decode_hex(&s.original)?;
         let pat = decode_hex(&s.patched)?;
-        let orig_hits = find_all(bytes, &orig);
-        let pat_hits = find_all(bytes, &pat);
+        let (orig_hits, pat_hits) = locate_site_matches(bytes, &orig, &pat);
         if orig_hits.len() + pat_hits.len() != s.expected_count {
             return Err(format!(
                 "Site '{}': expected {} match(es), found {} orig / {} patched",
@@ -828,8 +911,7 @@ pub fn revert_sites_in_memory(bytes: &[u8], sites: &[SiteSpec]) -> Result<Vec<u8
     for s in sites {
         let orig = decode_hex(&s.original)?;
         let pat = decode_hex(&s.patched)?;
-        let orig_hits = find_all(bytes, &orig);
-        let pat_hits = find_all(bytes, &pat);
+        let (orig_hits, pat_hits) = locate_site_matches(bytes, &orig, &pat);
         let mut leg_hits: Vec<(usize, usize)> = Vec::new();
         for leg_hex in &s.legacy {
             if let Ok(leg_b) = decode_hex(leg_hex) {

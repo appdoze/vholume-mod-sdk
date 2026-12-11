@@ -43,5 +43,6 @@ jobs:
           generate_release_notes: true
           files: |
             target/release/vholume-mod-api.exe
+            examples/unlock_all_levels.vmod.json
             schema/vmod.schema.json
             LICENSE

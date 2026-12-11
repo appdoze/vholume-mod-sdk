@@ -2,7 +2,7 @@
 
 Zero-unsafe (`#![forbid(unsafe_code)]`) **Rust SDK**, **Crash-Safe AngelScript VM Assembler**, **Portable `.vmod.json` Mod Manager**, and **Local HTTP/1.1 JSON REST API** for creating, verifying, and sharing **VHOLUME** mods.
 
-> **Pure Mod-Creation Framework**: This repository contains **zero pre-built gameplay mods** and **zero copyrighted game files**. It provides the SDK, CLI, HTTP API, and minimal starter templates in [`examples/`](examples/README.md) so you can build and share your own mods cleanly—with official leaderboard & speedrun uploads disabled by default (`uploads_off: true`).
+> **Open-Source Mod-Creation Framework**: This repository ships **zero copyrighted game files**—only the SDK, CLI, HTTP API, minimal starter templates, and **one full working example mod** ([`UnlockAllLevels`](examples/unlock_all_levels.vmod.json)) so you can see a complete mod end to end. Official leaderboard & speedrun uploads are disabled by default (`uploads_off: true`).
 
 ---
 
@@ -34,13 +34,13 @@ vholume-mod-api detect
 # 2. Verify your cache health
 vholume-mod-api info
 
-# 3. Verify one of the minimal starter templates without modifying game files
-vholume-mod-api verify-vmod examples/02_tail_hook_template.vmod.json
+# 3. Verify the full working example mod (UnlockAllLevels) without modifying game files
+vholume-mod-api verify-vmod examples/unlock_all_levels.vmod.json
 
-# 4. Install / uninstall your own .vmod.json mod (auto-creates vanilla backup on first run)
-vholume-mod-api install my_mod.vmod.json
+# 4. Install / uninstall any .vmod.json mod (auto-creates vanilla backup on first run)
+vholume-mod-api install examples/unlock_all_levels.vmod.json
 vholume-mod-api list
-vholume-mod-api uninstall my-mod-id
+vholume-mod-api uninstall unlock-all-levels
 
 # 5. Restore 100% clean vanilla cache anytime
 vholume-mod-api restore-vanilla
@@ -50,11 +50,15 @@ Override auto-discovery anytime with `--cache <PATH>`, `VHOLUME_CACHE`, or `VHOL
 
 ---
 
-## Starter Examples & Templates
+## Examples & Starter Templates
 
-See [`examples/README.md`](examples/README.md) for all runnable starter templates (no pre-built gameplay mods):
+See [`examples/README.md`](examples/README.md) for all runnable examples:
 
-### 1. Declarative `.vmod.json` Templates (Zero Programming, Survives Game Updates)
+### 1. Full Working Example Mod (`UnlockAllLevels`)
+- [`examples/unlock_all_levels.vmod.json`](examples/unlock_all_levels.vmod.json) — complete declarative `.vmod.json` mod unlocking all A-side & B-side levels locally without touching your save file (zero hardcoded hex bytes; works across game updates)
+- [`examples/rust_unlock_all_levels.rs`](examples/rust_unlock_all_levels.rs) — the exact same full working mod built with the Rust `ModBuilder` API
+
+### 2. Minimal Declarative `.vmod.json` Templates (Zero Programming)
 - [`examples/01_constant_patch_template.vmod.json`](examples/01_constant_patch_template.vmod.json) — patch a single numeric constant (`const_patches`)
 - [`examples/02_tail_hook_template.vmod.json`](examples/02_tail_hook_template.vmod.json) — minimal Hello-World symbolic VM tail hook (`SUSPEND` + `RET 3`)
 - [`schema/vmod.schema.json`](schema/vmod.schema.json) — JSON Schema for VS Code autocomplete & validation
@@ -82,7 +86,7 @@ See [`examples/README.md`](examples/README.md) for all runnable starter template
 }
 ```
 
-### 2. Type-Safe Rust SDK Starter (`vholume-mod-sdk`)
+### 3. Type-Safe Rust SDK Starter (`vholume-mod-sdk`)
 
 Add to your `Cargo.toml`:
 ```toml
@@ -122,7 +126,7 @@ fn main() -> Result<(), String> {
 }
 ```
 
-### 3. Local HTTP/1.1 JSON REST API (Python, JS/TS, Go, C#, Web UIs)
+### 4. Local HTTP/1.1 JSON REST API (Python, JS/TS, Go, C#, Web UIs)
 
 Start the zero-dependency local API server:
 ```bash

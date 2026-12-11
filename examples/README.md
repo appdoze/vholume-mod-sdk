@@ -1,6 +1,15 @@
-# Starter Examples & Templates
+# Examples & Starter Templates
 
-This SDK ships **no pre-built gameplay mods**—only minimal, self-contained templates showing how to use each layer of the API to build your own mods.
+This directory includes **one full working example mod** (`UnlockAllLevels`) so you can see a complete real-world mod end to end, plus minimal starter templates for building your own mods in JSON, Rust, Python, or Node.js.
+
+## Full Working Example Mod
+
+| File | What it does | How to run |
+|---|---|---|
+| [`unlock_all_levels.vmod.json`](unlock_all_levels.vmod.json) | Complete portable `.vmod.json` mod unlocking all A-side & B-side levels locally without touching your save file (zero hardcoded hex bytes; uploads disabled for fair play) | `vholume-mod-api verify-vmod examples/unlock_all_levels.vmod.json` (or `vholume-mod-api install examples/unlock_all_levels.vmod.json`) |
+| [`rust_unlock_all_levels.rs`](rust_unlock_all_levels.rs) | The exact same full working `UnlockAllLevels` mod built with the Rust `ModBuilder` API | `cargo run --release --example rust_unlock_all_levels` |
+
+## Minimal Starter Templates
 
 | File | What it demonstrates | How to run |
 |---|---|---|

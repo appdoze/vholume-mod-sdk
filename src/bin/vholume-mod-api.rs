@@ -5,15 +5,16 @@ use serde_json::json;
 use std::fs;
 use std::path::PathBuf;
 use vholume_mod_sdk::{
-    diff_caches, discover_install, port_catalog, resolve_cache_path, serve_http, Cache, ModBuilder,
-    ModManager, ModRecipe, VmodPackage,
+    diff_caches, discover_install, port_catalog, resolve_cache_path, resolve_pak_path, serve_http,
+    Cache, ModBuilder, ModManager, ModRecipe, PakArchive, PakBuilder, VmodPackage,
+    DEFAULT_MOUNT_POINT,
 };
 
 #[derive(Parser)]
 #[command(
     name = "vholume-mod-api",
     version,
-    about = "Open-source VHOLUME Mod Creation API Server, Portable .vmod.json Manager & CLI (Zero-Unsafe Rust)"
+    about = "Open-source VHOLUME Mod Creation API Server, UE5.4 .pak Modding Engine, Portable .vmod.json Manager & CLI (Zero-Unsafe Rust)"
 )]
 struct Cli {
     /// Path to clean vanilla PrecompiledScript.Cache (auto-detected via Steam libraryfolders.vdf or VHOLUME_CACHE)
@@ -30,7 +31,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Auto-detect VHOLUME Steam installation paths
+    /// Auto-detect VHOLUME Steam installation paths (cache, backups, Paks)
     Detect,
     /// Start local HTTP/1.1 JSON REST API server (default http://127.0.0.1:7780)
     Serve {
@@ -54,6 +55,11 @@ enum Cmd {
         #[arg(long)]
         end: Option<usize>,
     },
+    /// Unreal Engine 5.4 `.pak` inspection, extraction, verification, and `_P.pak` packing
+    Pak {
+        #[command(subcommand)]
+        action: PakCmd,
+    },
     /// Build, VM-verify, and optionally export/register/apply a mod from a declarative JSON recipe
     Build {
         recipe: PathBuf,
@@ -76,15 +82,15 @@ enum Cmd {
         #[arg(long)]
         apply_live: Option<PathBuf>,
     },
-    /// Verify a portable .vmod.json package against the clean cache without modifying game files
+    /// Verify a portable .vmod.json package (bytecode and/or pak_patches) without modifying game files
     VerifyVmod { vmod: PathBuf },
-    /// Safely install a portable .vmod.json package onto the live VHOLUME cache (creates clean backup on first run)
+    /// Safely install a portable .vmod.json package (bytecode and/or _P.pak) onto VHOLUME
     Install { vmod: PathBuf },
-    /// Uninstall a previously installed .vmod.json mod by id or name
+    /// Uninstall a previously installed .vmod.json mod by id or name (reverts cache & deletes owned _P.pak)
     Uninstall { id_or_name: String },
-    /// List installed .vmod.json mods and verify live cache integrity
+    /// List installed .vmod.json mods (cache + _P.pak) and verify live cache integrity
     List,
-    /// Restore VHOLUME PrecompiledScript.Cache from the verified vanilla backup
+    /// Restore VHOLUME PrecompiledScript.Cache from vanilla backup and remove managed _P.pak files
     RestoreVanilla,
     /// Diff two PrecompiledScript.Cache builds (changed functions & shifted class property offsets)
     Diff { old_cache: PathBuf, new_cache: PathBuf },
@@ -98,6 +104,53 @@ enum Cmd {
     },
 }
 
+#[derive(Subcommand)]
+enum PakCmd {
+    /// Print `.pak` metadata, compression methods, entry count, and index SHA-1 validity
+    Info {
+        /// Path to `.pak` file (defaults to auto-detected VHOLUME-Windows.pak)
+        pak: Option<PathBuf>,
+    },
+    /// List/search assets inside a `.pak` archive
+    List {
+        /// Path to `.pak` file (defaults to auto-detected VHOLUME-Windows.pak)
+        pak: Option<PathBuf>,
+        /// Case-insensitive substring filter
+        #[arg(short, long)]
+        filter: Option<String>,
+        /// Maximum entries to return
+        #[arg(short, long, default_value_t = 100)]
+        limit: usize,
+    },
+    /// Extract (and decompress Oodle/Zlib) a single asset from a `.pak` to disk
+    Extract {
+        /// Asset path inside the pak (e.g. VHOLUME/Content/Blueprints/BP_Example.uasset)
+        asset: String,
+        /// Destination file path on disk
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Path to `.pak` file (defaults to auto-detected VHOLUME-Windows.pak)
+        #[arg(long)]
+        pak: Option<PathBuf>,
+    },
+    /// Pack a directory or single file into a valid UE 5.4 `_P.pak` override archive
+    Pack {
+        /// Input directory or file on disk
+        input: PathBuf,
+        /// Output `_P.pak` file path
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Optional path prefix inside the pak (e.g. VHOLUME/Content/...)
+        #[arg(long, default_value = "")]
+        prefix: String,
+        /// Pak mount point (default `../../../`)
+        #[arg(long, default_value = DEFAULT_MOUNT_POINT)]
+        mount: String,
+    },
+    /// Verify a `.pak` archive's index SHA-1 hashes and structure
+    Verify { pak: PathBuf },
+}
+
 fn build_manager(cli_cache: Option<&PathBuf>) -> Result<ModManager, String> {
     let inst = discover_install().ok_or_else(|| {
         "Could not auto-detect VHOLUME Steam installation. Set VHOLUME_DIR to your VHOLUME folder."
@@ -107,7 +160,95 @@ fn build_manager(cli_cache: Option<&PathBuf>) -> Result<ModManager, String> {
         Some(p) if p.exists() && p != &inst.live_cache => p.clone(),
         _ => inst.vanilla_backup,
     };
-    Ok(ModManager::new(inst.live_cache, backup, inst.state_dir))
+    let base_pak = if inst.base_pak.exists() {
+        Some(inst.base_pak)
+    } else {
+        None
+    };
+    Ok(ModManager::new(inst.live_cache, backup, inst.state_dir)
+        .with_paks(inst.paks_dir, base_pak))
+}
+
+fn run_pak_cmd(action: PakCmd) -> Result<(), String> {
+    match action {
+        PakCmd::Info { pak } => {
+            let p = resolve_pak_path(pak)?;
+            let arc = PakArchive::open(&p)?;
+            println!("{}", serde_json::to_string_pretty(&arc.info()).unwrap());
+            Ok(())
+        }
+        PakCmd::List { pak, filter, limit } => {
+            let p = resolve_pak_path(pak)?;
+            let arc = PakArchive::open(&p)?;
+            let all_matched = arc.list(filter.as_deref(), None);
+            let total = all_matched.len();
+            let items: Vec<_> = all_matched.into_iter().take(limit).collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "pak": p,
+                    "total_entries": arc.entries().len(),
+                    "matched": total,
+                    "returned": items.len(),
+                    "entries": items,
+                }))
+                .unwrap()
+            );
+            Ok(())
+        }
+        PakCmd::Extract { asset, out, pak } => {
+            let p = resolve_pak_path(pak)?;
+            let arc = PakArchive::open(&p)?;
+            let written = arc.extract_to(&asset, &out)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "pak": p,
+                    "asset": asset,
+                    "out": out,
+                    "bytes_written": written,
+                }))
+                .unwrap()
+            );
+            Ok(())
+        }
+        PakCmd::Pack {
+            input,
+            out,
+            prefix,
+            mount,
+        } => {
+            let mut builder = PakBuilder::new().mount_point(mount);
+            if input.is_dir() {
+                builder.add_directory(&input, &prefix)?;
+            } else if input.is_file() {
+                let fname = input
+                    .file_name()
+                    .ok_or("invalid input filename")?
+                    .to_string_lossy();
+                let pak_path = if prefix.is_empty() {
+                    fname.into_owned()
+                } else {
+                    format!("{}/{}", prefix.trim_end_matches('/'), fname)
+                };
+                builder.add_disk_file(pak_path, &input)?;
+            } else {
+                return Err(format!("input path does not exist: {}", input.display()));
+            }
+            let report = builder.write_to(&out)?;
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            Ok(())
+        }
+        PakCmd::Verify { pak } => {
+            let arc = PakArchive::open(&pak)?;
+            let info = arc.info();
+            if !info.index_hash_valid {
+                return Err(format!("pak index SHA-1 mismatch in {}", pak.display()));
+            }
+            println!("{}", serde_json::to_string_pretty(&info).unwrap());
+            Ok(())
+        }
+    }
 }
 
 fn run(cli: Cli) -> Result<(), String> {
@@ -124,6 +265,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 "live_cache": inst.live_cache,
                 "vanilla_backup": inst.vanilla_backup,
                 "vanilla_backup_exists": inst.vanilla_backup.exists(),
+                "paks_dir": inst.paks_dir,
+                "base_pak": inst.base_pak,
+                "base_pak_exists": inst.base_pak.exists(),
                 "state_dir": inst.state_dir,
             }))
             .unwrap()
@@ -135,6 +279,7 @@ fn run(cli: Cli) -> Result<(), String> {
 
     match cli.cmd {
         Cmd::Detect => unreachable!(),
+        Cmd::Pak { action } => run_pak_cmd(action),
         Cmd::Serve { host, port } => {
             let cache_path = resolve_cache_path(cli.cache)?;
             serve_http(&format!("{host}:{port}"), cache_path, catalog_path)
@@ -199,7 +344,13 @@ fn run(cli: Cli) -> Result<(), String> {
                     .spec
                     .name
                     .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() {
+                            c.to_ascii_lowercase()
+                        } else {
+                            '-'
+                        }
+                    })
                     .collect::<String>();
                 let pkg = VmodPackage::from_built(id, mod_version, author, "", &built);
                 pkg.save(&vp)?;
@@ -222,20 +373,41 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Cmd::VerifyVmod { vmod } => {
-            let cache_path = resolve_cache_path(cli.cache)?;
-            let cache = Cache::open(&cache_path)?;
             let pkg = VmodPackage::load(&vmod)?;
-            let built = pkg.resolve_and_verify(&cache)?;
+            let clean_cache = if pkg.recipe.is_some() || pkg.compiled.is_some() {
+                let cp = resolve_cache_path(cli.cache)?;
+                Some(Cache::open(&cp)?)
+            } else {
+                None
+            };
+            let needs_base_pak = pkg
+                .pak_patches
+                .iter()
+                .any(|p| p.assets.iter().any(|a| a.source_path.is_some()));
+            let base_pak = if needs_base_pak {
+                Some(PakArchive::open(resolve_pak_path(None)?)?)
+            } else {
+                None
+            };
+            let resolved = pkg.resolve_full(clean_cache.as_ref(), base_pak.as_ref())?;
+            let pak_summaries: Vec<_> = resolved
+                .built_paks
+                .iter()
+                .map(|(fname, bytes, cnt)| {
+                    json!({ "filename": fname, "size_bytes": bytes.len(), "asset_count": cnt })
+                })
+                .collect();
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "id": pkg.id,
-                    "name": built.spec.name,
+                    "name": pkg.name,
                     "version": pkg.version,
                     "author": pkg.author,
                     "uploads_off": pkg.uploads_off,
-                    "sites": built.spec.sites.len(),
-                    "verification": built.verification,
+                    "sites": resolved.built_cache_mod.as_ref().map(|b| b.spec.sites.len()).unwrap_or(0),
+                    "paks": pak_summaries,
+                    "verification": resolved.built_cache_mod.map(|b| b.verification),
                 }))
                 .unwrap()
             );
@@ -263,6 +435,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 serde_json::to_string_pretty(&json!({
                     "live_cache": mgr.live_cache,
                     "vanilla_backup_exists": mgr.vanilla_backup.exists(),
+                    "paks_dir": mgr.paks_dir,
                     "installed_count": state.installed.len(),
                     "installed": state.installed.values().map(|r| json!({
                         "id": r.id,
@@ -271,6 +444,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         "author": r.author,
                         "uploads_off": r.uploads_off,
                         "sites": r.spec.sites.len(),
+                        "installed_paks": r.installed_paks,
                     })).collect::<Vec<_>>(),
                     "live_verification": live_vr,
                 }))
@@ -290,7 +464,12 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("{}", serde_json::to_string_pretty(&diff_caches(&old, &new)).unwrap());
             Ok(())
         }
-        Cmd::PortCatalog { old_cache, new_cache, catalog_file, out } => {
+        Cmd::PortCatalog {
+            old_cache,
+            new_cache,
+            catalog_file,
+            out,
+        } => {
             let old = Cache::open(&old_cache)?;
             let new = Cache::open(&new_cache)?;
             let res = port_catalog(&old, &new, &catalog_file, out.as_deref())?;

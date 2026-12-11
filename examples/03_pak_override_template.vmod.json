@@ -1,0 +1,22 @@
+{
+  "$schema": "../schema/vmod.schema.json",
+  "schema_version": 1,
+  "id": "example-pak-override",
+  "name": "ExamplePakOverride",
+  "version": "0.1.0",
+  "author": "your-name",
+  "description": "Starter template showing how a copyright-free .vmod.json builds a UE 5.4 _P.pak override archive locally.",
+  "uploads_off": false,
+  "pak_patches": [
+    {
+      "pak_name": "ExampleOverride",
+      "mount_point": "../../../",
+      "assets": [
+        {
+          "target_path": "VHOLUME/Config/ExampleModMarker.ini",
+          "text_data": "[ExampleMod]\nEnabled=True\n"
+        }
+      ]
+    }
+  ]
+}

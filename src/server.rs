@@ -3,6 +3,8 @@ use crate::builder::{
     diff_caches, port_catalog, splice_with_text, ModBuilder, ModRecipe,
 };
 use crate::cache::{disasm_bytes, encode_hex, verify_bytes, Cache};
+use crate::pak::{decode_base64, encode_base64, PakArchive, PakBuilder, DEFAULT_MOUNT_POINT};
+use crate::steam::resolve_pak_path;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
@@ -50,6 +52,11 @@ pub fn serve_http(
     println!("    POST /api/splice        {{ func, site_name, script, patch_at?, var_space?, stack_needed? }}");
     println!("    POST /api/build-mod     {{ name, uploads_off?, const_patches?, hooks?, after_install? }}");
     println!("    POST /api/verify        {{ cache_path }}");
+    println!("    POST /api/verify-vmod   {{ VmodPackage JSON }}");
+    println!("    GET  /api/pak/info?pak=");
+    println!("    GET  /api/pak/list?filter=&limit=100&pak=");
+    println!("    POST /api/pak/extract   {{ asset, out_path?, pak? }}");
+    println!("    POST /api/pak/pack      {{ files: [{{ path, base64|text }}], out_path, mount_point? }}");
     println!("    POST /api/diff          {{ old_cache, new_cache }}");
     println!("    POST /api/port-catalog  {{ old_cache, new_cache, catalog_path, out_path? }}");
     println!("==========================================================================================");
@@ -267,21 +274,116 @@ fn dispatch(
         ("POST", "/api/verify-vmod") => {
             let pkg: crate::vmod::VmodPackage =
                 serde_json::from_slice(body).map_err(|e| (400, format!("invalid VmodPackage: {e}")))?;
-            let built = pkg.resolve_and_verify(&state.cache).map_err(|e| (400, e))?;
-            let conflicts = match &state.catalog_path {
-                Some(cp) if cp.exists() => built.check_conflicts_against_catalog(&state.cache, cp).unwrap_or_default(),
+            let needs_base_pak = pkg
+                .pak_patches
+                .iter()
+                .any(|p| p.assets.iter().any(|a| a.source_path.is_some()));
+            let base_pak = if needs_base_pak {
+                let bp = resolve_pak_path(None).map_err(|e| (400, e))?;
+                Some(PakArchive::open(&bp).map_err(|e| (400, e))?)
+            } else {
+                None
+            };
+            let resolved = pkg
+                .resolve_full(Some(&state.cache), base_pak.as_ref())
+                .map_err(|e| (400, e))?;
+            let conflicts = match (&state.catalog_path, &resolved.built_cache_mod) {
+                (Some(cp), Some(built)) if cp.exists() => built
+                    .check_conflicts_against_catalog(&state.cache, cp)
+                    .unwrap_or_default(),
                 _ => Vec::new(),
             };
+            let paks: Vec<_> = resolved
+                .built_paks
+                .iter()
+                .map(|(fname, bytes, cnt)| {
+                    json!({ "filename": fname, "size_bytes": bytes.len(), "asset_count": cnt })
+                })
+                .collect();
             Ok(json!({
                 "id": pkg.id,
-                "name": built.spec.name,
+                "name": pkg.name,
                 "version": pkg.version,
                 "author": pkg.author,
                 "uploads_off": pkg.uploads_off,
-                "mod": built.spec,
-                "verification": built.verification,
+                "mod": resolved.built_cache_mod.as_ref().map(|b| &b.spec),
+                "verification": resolved.built_cache_mod.as_ref().map(|b| &b.verification),
+                "paks": paks,
                 "catalog_conflicts": conflicts,
             }))
+        }
+        ("GET", "/api/pak/info") => {
+            let pak_p = resolve_pak_path(q.get("pak").map(PathBuf::from)).map_err(|e| (400, e))?;
+            let arc = PakArchive::open(&pak_p).map_err(|e| (400, e))?;
+            Ok(serde_json::to_value(arc.info()).unwrap())
+        }
+        ("GET", "/api/pak/list") => {
+            let pak_p = resolve_pak_path(q.get("pak").map(PathBuf::from)).map_err(|e| (400, e))?;
+            let filter = q.get("filter").map(String::as_str);
+            let limit = q.get("limit").and_then(|s| s.parse().ok()).unwrap_or(100usize);
+            let arc = PakArchive::open(&pak_p).map_err(|e| (400, e))?;
+            let matched = arc.list(filter, None);
+            let total_matched = matched.len();
+            let items: Vec<_> = matched.into_iter().take(limit).collect();
+            Ok(json!({
+                "pak": pak_p,
+                "total_entries": arc.entries().len(),
+                "total_matched": total_matched,
+                "entries": items,
+            }))
+        }
+        ("POST", "/api/pak/extract") => {
+            let v: Value = serde_json::from_slice(body).map_err(|e| (400, format!("invalid json: {e}")))?;
+            let asset = v.get("asset").and_then(Value::as_str).ok_or((400, "missing 'asset'".into()))?;
+            let pak_opt = v.get("pak").and_then(Value::as_str).map(PathBuf::from);
+            let pak_p = resolve_pak_path(pak_opt).map_err(|e| (400, e))?;
+            let arc = PakArchive::open(&pak_p).map_err(|e| (400, e))?;
+            let bytes = arc.read_entry(asset).map_err(|e| (404, e))?;
+            if let Some(out_p) = v.get("out_path").and_then(Value::as_str) {
+                let p = Path::new(out_p);
+                if let Some(parent) = p.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent).map_err(|e| (400, e.to_string()))?;
+                    }
+                }
+                fs::write(p, &bytes).map_err(|e| (400, e.to_string()))?;
+                Ok(json!({ "asset": asset, "out_path": out_p, "size_bytes": bytes.len() }))
+            } else {
+                Ok(json!({
+                    "asset": asset,
+                    "size_bytes": bytes.len(),
+                    "base64": encode_base64(&bytes),
+                }))
+            }
+        }
+        ("POST", "/api/pak/pack") => {
+            let v: Value = serde_json::from_slice(body).map_err(|e| (400, format!("invalid json: {e}")))?;
+            let out_p = v.get("out_path").and_then(Value::as_str).ok_or((400, "missing 'out_path'".into()))?;
+            let mount = v
+                .get("mount_point")
+                .and_then(Value::as_str)
+                .unwrap_or(DEFAULT_MOUNT_POINT);
+            let files = v
+                .get("files")
+                .and_then(Value::as_array)
+                .ok_or((400, "missing 'files' array".into()))?;
+            let mut builder = PakBuilder::new().mount_point(mount);
+            for item in files {
+                let p = item
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or((400, "each file entry requires 'path'".into()))?;
+                let bytes = if let Some(b64) = item.get("base64").and_then(Value::as_str) {
+                    decode_base64(b64).map_err(|e| (400, e))?
+                } else if let Some(txt) = item.get("text").and_then(Value::as_str) {
+                    txt.as_bytes().to_vec()
+                } else {
+                    return Err((400, format!("file '{p}' must include 'base64' or 'text'")));
+                };
+                builder.add_file(p, bytes);
+            }
+            let report = builder.write_to(out_p).map_err(|e| (400, e))?;
+            Ok(serde_json::to_value(report).unwrap())
         }
         ("POST", "/api/verify") => {
             let v: Value = serde_json::from_slice(body).map_err(|e| (400, format!("invalid json: {e}")))?;

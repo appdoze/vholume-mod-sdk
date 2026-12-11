@@ -3,8 +3,8 @@
 //! # `vholume-mod-sdk`
 //!
 //! Zero-unsafe Rust SDK, crash-safe downward-stack AngelScript VM assembler,
-//! full bytecode verifier, portable `.vmod.json` mod manager, and local HTTP JSON REST API
-//! for creating and sharing verified VHOLUME mods.
+//! Unreal Engine 5.4 `.pak` reader/extractor/`_P.pak` builder, full bytecode verifier,
+//! portable `.vmod.json` mod manager, and local HTTP JSON REST API for VHOLUME modding.
 //!
 //! ## Quick Example (Rust API)
 //! ```no_run
@@ -33,6 +33,7 @@
 pub mod asm;
 pub mod builder;
 pub mod cache;
+pub mod pak;
 pub mod server;
 pub mod steam;
 pub mod vmod;
@@ -47,9 +48,17 @@ pub use builder::{
     ModBuilder, ModRecipe, ModSpec, SiteSpec,
 };
 pub use cache::{verify_bytes, Cache, DisasmInsn, ScriptFunc, SymTable, UnusedField, VerifyReport};
+pub use pak::{
+    decode_base64, encode_base64, fnv1a_ue5, normalize_pak_path, sha1, PakArchive, PakBlock,
+    PakBuilder, PakEntryMeta, PakInfo, PakWriteReport, DEFAULT_MOUNT_POINT, PAK_MAGIC,
+    PAK_VERSION_11,
+};
 pub use server::serve_http;
 pub use steam::{
     discover_install, parse_steam_library_vdf, resolve_cache_path, resolve_live_cache_path,
-    VholumeInstall, VHOLUME_APP_ID,
+    resolve_pak_path, VholumeInstall, VHOLUME_APP_ID,
 };
-pub use vmod::{InstallReport, InstalledRecord, ManagerState, ModManager, UninstallReport, VmodPackage};
+pub use vmod::{
+    BuiltPakSummary, InstallReport, InstalledRecord, ManagerState, ModManager, PakAssetPatch,
+    PakBytePatch, PakPatchRecipe, ResolvedVmod, UninstallReport, VmodPackage,
+};

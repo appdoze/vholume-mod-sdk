@@ -1,6 +1,6 @@
 # `vholume-mod-sdk` & `vholume-mod-api`
 
-Zero-unsafe (`#![forbid(unsafe_code)]`) **Rust SDK**, **Crash-Safe AngelScript VM Assembler**, **Portable `.vmod.json` Mod Manager**, and **Local HTTP/1.1 JSON REST API** for creating, verifying, and sharing **VHOLUME** mods.
+Zero-unsafe (`#![forbid(unsafe_code)]`) **Rust SDK**, **Crash-Safe AngelScript VM Assembler**, **UE 5.4 `.pak` Modding Engine (Oodle/Zlib reader + `_P.pak` builder)**, **Portable `.vmod.json` Mod Manager**, and **Local HTTP/1.1 JSON REST API** for creating, verifying, and sharing **VHOLUME** mods.
 
 > **Open-Source Mod-Creation Framework**: This repository ships **zero copyrighted game files**—only the SDK, CLI, HTTP API, minimal starter templates, and **one full working example mod** ([`UnlockAllLevels`](examples/unlock_all_levels.vmod.json)) so you can see a complete mod end to end. Official leaderboard & speedrun uploads are disabled by default (`uploads_off: true`).
 
@@ -13,7 +13,8 @@ Manually hex-patching Unreal Engine 5.4 AngelScript `PrecompiledScript.Cache` fi
 `vholume-mod-sdk` provides safe building blocks:
 - **Automatic Downward-Stack Allocator** (`VmAsm`): Unreal AngelScript local frames grow *downward* (`PSF N` occupies `N .. N-K+1`). Typed handles (`SlotBool`, `SlotPtr`, `SlotFVec`, `SlotFRot`, `SlotFName`, `SlotFKey`) prevent stack-overlap crashes by construction.
 - **Full Bytecode Verifier**: every build, install, and uninstall verifies all **120 modules / 2,935+ functions** in memory (~8 ms) before writing a single byte to disk via atomic rename.
-- **Portable `.vmod.json` Packages**: share tiny declarative recipes on GitHub/Nexus/Thunderstore that compile fresh against the player's own game build—and automatically back up vanilla `PrecompiledScript.Cache` on first install.
+- **Portable `.vmod.json` Packages**: share tiny declarative recipes (bytecode hooks, constant patches, and/or `_P.pak` asset overrides) on GitHub/Nexus/Thunderstore that compile fresh against the player's own game build—and automatically back up vanilla `PrecompiledScript.Cache` on first install.
+- **Full UE 5.4 `.pak` Modding Engine** (`PakArchive` & `PakBuilder`): stream-index the 5.7 GB `VHOLUME-Windows.pak` in ~20 ms, extract Oodle/Zlib/uncompressed assets, apply verified byte/UTF-8 patches, and pack valid v11 `_P.pak` override archives with FNV1a-64 `PathHashIndex` and SHA-1 hashes.
 - **1-Command Update Porting**: `diff` and `port-catalog` automatically map old→new pointers and detect shifted class property offsets after VHOLUME patches.
 - **Language-Agnostic HTTP JSON API**: build mods from Python, JavaScript/TypeScript, Go, C#, PowerShell, or web UIs via `http://127.0.0.1:7780/api/...`.
 
@@ -42,7 +43,13 @@ vholume-mod-api install examples/unlock_all_levels.vmod.json
 vholume-mod-api list
 vholume-mod-api uninstall unlock-all-levels
 
-# 5. Restore 100% clean vanilla cache anytime
+# 5. Inspect, extract, or build UE 5.4 .pak / _P.pak override mods
+vholume-mod-api pak info
+vholume-mod-api pak list --filter Blueprints --limit 25
+vholume-mod-api pak extract VHOLUME/Content/Blueprints/Gameplay/BP_flashlight.uasset --out BP_flashlight.uasset
+vholume-mod-api pak pack ./my_assets_dir --out VHOLUME_MyMod_P.pak
+
+# 6. Restore 100% clean vanilla cache & remove managed _P.pak mods anytime
 vholume-mod-api restore-vanilla
 ```
 
@@ -143,7 +150,11 @@ vholume-mod-api serve --port 7780
 | `POST` | `/api/asm` | Assemble symbolic AngelScript VM text to hex + disassembly |
 | `POST` | `/api/splice` | Splice symbolic VM code into a function & verify all VM functions |
 | `POST` | `/api/build-mod` | Compile a `ModRecipe` JSON -> verified `ModSpec` |
-| `POST` | `/api/verify-vmod` | Validate & VM-verify a `.vmod.json` package without touching disk |
+| `POST` | `/api/verify-vmod` | Validate & verify a `.vmod.json` package (bytecode + `pak_patches`) without touching disk |
+| `GET` | `/api/pak/info?pak=` | Read UE 5.4 `.pak` version, compression methods, entry count & index SHA-1 validity |
+| `GET` | `/api/pak/list?filter=&limit=100` | Search/list assets inside `VHOLUME-Windows.pak` or any `_P.pak` |
+| `POST` | `/api/pak/extract` | Extract & decompress (Oodle/Zlib/None) any asset to disk or Base64 |
+| `POST` | `/api/pak/pack` | Build a verified UE 5.4 `_P.pak` override archive from Base64/text files |
 | `POST` | `/api/verify` | Verify any `PrecompiledScript.Cache` file on disk |
 | `POST` | `/api/diff` | Diff two cache builds (changed functions & shifted class offsets) |
 | `POST` | `/api/port-catalog` | Auto-port a JSON mod catalog across VHOLUME updates |

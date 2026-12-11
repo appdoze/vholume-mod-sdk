@@ -3,8 +3,9 @@ use std::fs;
 use std::path::PathBuf;
 use vholume_mod_sdk::{
     apply_sites_in_memory, diff_caches, parse_steam_library_vdf, resolve_cache_path,
-    revert_sites_in_memory, Cache, ConstPatchRecipe, HookRecipe, KeySpec, ModBuilder, ModManager,
-    ModRecipe, MovementMode, SiteSpec, VmodPackage,
+    resolve_pak_path, revert_sites_in_memory, Cache, ConstPatchRecipe, HookRecipe, KeySpec,
+    ModBuilder, ModManager, ModRecipe, MovementMode, PakArchive, PakAssetPatch, PakBuilder,
+    PakBytePatch, PakPatchRecipe, SiteSpec, VmodPackage,
 };
 
 // ---------------------------------------------------------------------------
@@ -196,6 +197,7 @@ fn test_declarative_json_recipe_and_vmod_manager_lifecycle() {
             after_uninstall: vec![],
         }),
         compiled: None,
+        pak_patches: vec![],
     };
 
     let pkg2 = VmodPackage {
@@ -225,6 +227,7 @@ fn test_declarative_json_recipe_and_vmod_manager_lifecycle() {
             after_uninstall: vec![],
         }),
         compiled: None,
+        pak_patches: vec![],
     };
 
     let r1 = mgr.install(&pkg1).expect("install pkg1");
@@ -293,6 +296,103 @@ fn test_unlock_all_levels_example_vmod_full_lifecycle() {
     );
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_ci_pak_patch_vmod_install_and_uninstall() {
+    let root = env::temp_dir().join("vholume_sdk_ci_pak_vmod_test");
+    let _ = fs::remove_dir_all(&root);
+    let paks_dir = root.join("Paks");
+    let state_dir = root.join("state");
+    fs::create_dir_all(&paks_dir).expect("mkdir paks");
+
+    // Create a synthetic base pak on disk so this test runs cleanly on GitHub Actions CI!
+    let base_pak_path = paks_dir.join("SyntheticBase.pak");
+    let mut base_builder = PakBuilder::new();
+    base_builder.add_file(
+        "VHOLUME/Config/Sample.ini",
+        b"[Sample]\nSetting=OriginalValue\n".to_vec(),
+    );
+    base_builder.write_to(&base_pak_path).expect("write base pak");
+
+    let pkg = VmodPackage {
+        schema: None,
+        schema_version: 1,
+        id: "ci-pak-mod".into(),
+        name: "CiPakMod".into(),
+        version: "1.0.0".into(),
+        author: "ci".into(),
+        description: "Extracts from base pak, patches UTF-8 value, builds _P.pak".into(),
+        game_version_hint: None,
+        uploads_off: false,
+        recipe: None,
+        compiled: None,
+        pak_patches: vec![PakPatchRecipe {
+            pak_name: "CiSample".into(),
+            mount_point: "../../../".into(),
+            assets: vec![PakAssetPatch {
+                source_path: Some("VHOLUME/Config/Sample.ini".into()),
+                target_path: None,
+                replacements: vec![PakBytePatch::Utf8 {
+                    find_utf8: "OriginalValue".into(),
+                    replace_utf8: "PatchedBySdk".into(),
+                    expected_count: 1,
+                }],
+                text_data: None,
+                base64_data: None,
+            }],
+        }],
+    };
+
+    let mgr = ModManager::new(
+        root.join("unused.Cache"),
+        root.join("unused.bak"),
+        state_dir,
+    )
+    .with_paks(paks_dir.clone(), Some(base_pak_path));
+
+    let rep = mgr.install(&pkg).expect("install pak-only vmod");
+    assert_eq!(rep.paks_installed.len(), 1);
+    assert_eq!(rep.paks_installed[0].filename, "VHOLUME_CiSample_P.pak");
+
+    let out_pak_path = paks_dir.join("VHOLUME_CiSample_P.pak");
+    assert!(out_pak_path.exists());
+    let built_pak = PakArchive::open(&out_pak_path).expect("reopen generated _P.pak");
+    assert!(built_pak.info().index_hash_valid);
+    assert_eq!(
+        built_pak.read_entry("VHOLUME/Config/Sample.ini").unwrap(),
+        b"[Sample]\nSetting=PatchedBySdk\n"
+    );
+
+    let uninst = mgr.uninstall("ci-pak-mod").expect("uninstall pak-only vmod");
+    assert_eq!(uninst.paks_removed, vec!["VHOLUME_CiSample_P.pak"]);
+    assert!(!out_pak_path.exists());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_live_vholume_windows_pak_oodle_extract() {
+    let Ok(base_pak_path) = resolve_pak_path(None) else {
+        return;
+    };
+    let pak = PakArchive::open(&base_pak_path).expect("open VHOLUME-Windows.pak");
+    let info = pak.info();
+    assert_eq!(info.version, 11);
+    assert!(info.index_hash_valid);
+    assert!(info.entry_count > 1000);
+
+    // Extract & Oodle-decompress a small JSON/uplugin entry from the 5.7 GB base pak!
+    let target = pak
+        .list(Some(".uplugin"), Some(5))
+        .into_iter()
+        .next()
+        .expect("expected at least one .uplugin in VHOLUME-Windows.pak");
+    let bytes = pak
+        .read_entry(&target.path)
+        .expect("Oodle-decompress entry from VHOLUME-Windows.pak");
+    let text = std::str::from_utf8(&bytes).expect("uplugin must be valid UTF-8 JSON");
+    assert!(text.contains("FileVersion") || text.contains("FriendlyName"));
 }
 
 #[test]

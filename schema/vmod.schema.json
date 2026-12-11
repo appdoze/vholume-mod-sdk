@@ -7,7 +7,8 @@
   "required": ["id", "name", "version", "author"],
   "anyOf": [
     { "required": ["recipe"] },
-    { "required": ["compiled"] }
+    { "required": ["compiled"] },
+    { "required": ["pak_patches"] }
   ],
   "properties": {
     "$schema": { "type": "string" },
@@ -89,6 +90,54 @@
         },
         "after_install": { "type": "array", "items": { "type": "string" } },
         "after_uninstall": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "pak_patches": {
+      "type": "array",
+      "description": "Declarative UE 5.4 _P.pak override archives built locally from VHOLUME-Windows.pak or custom assets.",
+      "items": {
+        "type": "object",
+        "required": ["pak_name", "assets"],
+        "properties": {
+          "pak_name": { "type": "string", "pattern": "^[A-Za-z0-9_-]+$" },
+          "mount_point": { "type": "string", "default": "../../../" },
+          "assets": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "source_path": { "type": "string", "description": "Asset path to extract from VHOLUME-Windows.pak." },
+                "target_path": { "type": "string", "description": "Target path inside the generated _P.pak (defaults to source_path)." },
+                "text_data": { "type": "string", "description": "Optional brand-new UTF-8 file contents." },
+                "base64_data": { "type": "string", "description": "Optional brand-new raw bytes encoded as Base64." },
+                "replacements": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "oneOf": [
+                      {
+                        "required": ["original_hex", "patched_hex"],
+                        "properties": {
+                          "original_hex": { "type": "string", "pattern": "^[0-9a-fA-F]+$" },
+                          "patched_hex": { "type": "string", "pattern": "^[0-9a-fA-F]+$" },
+                          "expected_count": { "type": "integer", "minimum": 1, "default": 1 }
+                        }
+                      },
+                      {
+                        "required": ["find_utf8", "replace_utf8"],
+                        "properties": {
+                          "find_utf8": { "type": "string" },
+                          "replace_utf8": { "type": "string" },
+                          "expected_count": { "type": "integer", "minimum": 1, "default": 1 }
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
       }
     }
   }

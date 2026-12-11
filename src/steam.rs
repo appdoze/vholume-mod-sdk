@@ -23,6 +23,10 @@ pub struct VholumeInstall {
     pub live_cache: PathBuf,
     /// Clean vanilla backup path (may not exist yet until first backup).
     pub vanilla_backup: PathBuf,
+    /// Unreal `VHOLUME/Content/Paks` directory for base and `_P.pak` override archives.
+    pub paks_dir: PathBuf,
+    /// Primary game archive (`VHOLUME/Content/Paks/VHOLUME-Windows.pak`).
+    pub base_pak: PathBuf,
     /// Directory used by `vholume-mod-api` for installed `.vmod.json` state.
     pub state_dir: PathBuf,
 }
@@ -30,6 +34,8 @@ pub struct VholumeInstall {
 impl VholumeInstall {
     pub fn from_root(root: PathBuf) -> Self {
         let live_cache = root.join("VHOLUME").join("Script").join("PrecompiledScript.Cache");
+        let paks_dir = root.join("VHOLUME").join("Content").join("Paks");
+        let base_pak = paks_dir.join("VHOLUME-Windows.pak");
         let state_dir = root.join("Mods").join("vholume-mod-api");
         let vanilla_backup = root
             .join("Mods")
@@ -39,6 +45,8 @@ impl VholumeInstall {
             root,
             live_cache,
             vanilla_backup,
+            paks_dir,
+            base_pak,
             state_dir,
         }
     }
@@ -131,6 +139,25 @@ pub fn resolve_live_cache_path(explicit: Option<PathBuf>) -> Result<PathBuf, Str
         "Could not auto-detect live VHOLUME PrecompiledScript.Cache. Pass --live-cache <PATH> or set VHOLUME_DIR."
             .into(),
     )
+}
+
+/// Resolve the base `VHOLUME-Windows.pak` (or an explicit `.pak` path).
+pub fn resolve_pak_path(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
+    if let Some(p) = explicit {
+        return Ok(p);
+    }
+    if let Ok(env_p) = env::var("VHOLUME_PAK") {
+        let p = PathBuf::from(env_p);
+        if p.exists() {
+            return Ok(p);
+        }
+    }
+    if let Some(inst) = discover_install() {
+        if inst.base_pak.exists() {
+            return Ok(inst.base_pak);
+        }
+    }
+    Err("Could not auto-detect VHOLUME-Windows.pak. Pass --pak <PATH> or set VHOLUME_PAK.".into())
 }
 
 /// Parse Valve's `libraryfolders.vdf` text and extract all library root paths.

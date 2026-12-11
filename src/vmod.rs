@@ -1,11 +1,14 @@
 //! Portable open-source `.vmod.json` mod package format and safe atomic installer/uninstaller.
 //!
 //! `.vmod.json` files can be shared publicly on GitHub/Thunderstore/Nexus without distributing
-//! any copyrighted game assets. They contain either:
-//! - A declarative `recipe` (recommended: auto-compiles cleanly against any compatible game update), or
-//! - A `compiled` `ModSpec` (for advanced Rust SDK mods built with custom VM closures).
+//! any copyrighted game assets. They can contain any combination of:
+//! - A declarative AngelScript `recipe` (compiled fresh against the player's `PrecompiledScript.Cache`),
+//! - Pre-compiled `ModSpec` bytecode sites (for Rust SDK closure mods), and/or
+//! - Declarative `pak_patches` that extract assets from the player's own `VHOLUME-Windows.pak`,
+//!   apply verified byte/string patches (or package small custom config/assets), and emit a
+//!   `VHOLUME_<pak_name>_P.pak` override archive into `VHOLUME/Content/Paks/`.
 //!
-//! By default (`uploads_off = true`), every installed mod automatically disables official
+//! By default (`uploads_off = true`), every bytecode mod automatically disables official
 //! leaderboard and speedrun uploads using ref-counted shared sites so modded runs never pollute
 //! official rankings.
 
@@ -13,7 +16,8 @@ use crate::builder::{
     apply_sites_in_memory, check_mod_overlaps_against_map, revert_sites_in_memory, BuiltMod,
     ModBuilder, ModRecipe, ModSpec,
 };
-use crate::cache::{verify_bytes, Cache, VerifyReport};
+use crate::cache::{decode_hex, find_all, verify_bytes, Cache, VerifyReport};
+use crate::pak::{decode_base64, normalize_pak_path, PakArchive, PakBuilder, DEFAULT_MOUNT_POINT};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -27,6 +31,172 @@ fn default_schema_version() -> u32 {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_one() -> usize {
+    1
+}
+
+fn default_mount_point() -> String {
+    DEFAULT_MOUNT_POINT.into()
+}
+
+/// Declarative byte or UTF-8 replacement applied to an extracted asset inside a `.pak`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PakBytePatch {
+    Hex {
+        original_hex: String,
+        patched_hex: String,
+        #[serde(default = "default_one")]
+        expected_count: usize,
+    },
+    Utf8 {
+        find_utf8: String,
+        replace_utf8: String,
+        #[serde(default = "default_one")]
+        expected_count: usize,
+    },
+}
+
+/// One asset entry to build into a `_P.pak` override archive.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PakAssetPatch {
+    /// Source asset path inside `VHOLUME-Windows.pak` (omit if providing `text_data` or `base64_data`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
+    /// Target path inside the generated `_P.pak` (defaults to `source_path`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_path: Option<String>,
+    /// Verified byte/string replacements applied to the extracted asset bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replacements: Vec<PakBytePatch>,
+    /// Optional brand-new UTF-8 file contents (e.g. a custom `.ini` or `.json` file).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_data: Option<String>,
+    /// Optional brand-new raw bytes encoded as Base64.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base64_data: Option<String>,
+}
+
+/// Declarative `_P.pak` override recipe (builds `VHOLUME_<pak_name>_P.pak` locally).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PakPatchRecipe {
+    /// Short alphanumeric name (e.g. `"CustomUI"` -> installs `VHOLUME_CustomUI_P.pak`).
+    pub pak_name: String,
+    #[serde(default = "default_mount_point")]
+    pub mount_point: String,
+    pub assets: Vec<PakAssetPatch>,
+}
+
+impl PakPatchRecipe {
+    pub fn output_filename(&self) -> Result<String, String> {
+        let clean = self.pak_name.trim();
+        if clean.is_empty()
+            || !clean
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(format!(
+                "invalid pak_name '{}' (use only ASCII letters, digits, '_' or '-')",
+                self.pak_name
+            ));
+        }
+        if clean.ends_with("_P.pak") {
+            Ok(clean.to_string())
+        } else if clean.starts_with("VHOLUME_") {
+            Ok(format!("{clean}_P.pak"))
+        } else {
+            Ok(format!("VHOLUME_{clean}_P.pak"))
+        }
+    }
+
+    /// Build the `_P.pak` bytes in memory, extracting source assets from `base_pak` when referenced.
+    pub fn build_pak_bytes(&self, base_pak: Option<&PakArchive>) -> Result<(String, Vec<u8>, usize), String> {
+        let filename = self.output_filename()?;
+        let mut builder = PakBuilder::new().mount_point(self.mount_point.clone());
+
+        for asset in &self.assets {
+            let mut data = if let Some(ref src) = asset.source_path {
+                let pak = base_pak.ok_or_else(|| {
+                    format!(
+                        "pak_patch '{}' references '{}' from VHOLUME-Windows.pak, but base pak was not found",
+                        self.pak_name, src
+                    )
+                })?;
+                pak.read_entry(src)?
+            } else if let Some(ref b64) = asset.base64_data {
+                decode_base64(b64)?
+            } else if let Some(ref txt) = asset.text_data {
+                txt.as_bytes().to_vec()
+            } else {
+                return Err(format!(
+                    "pak asset in '{}' must specify source_path, text_data, or base64_data",
+                    self.pak_name
+                ));
+            };
+
+            for rep in &asset.replacements {
+                data = apply_pak_byte_patch(&data, rep)?;
+            }
+
+            let target = asset
+                .target_path
+                .as_deref()
+                .or(asset.source_path.as_deref())
+                .ok_or_else(|| {
+                    format!(
+                        "pak asset in '{}' must specify target_path when source_path is omitted",
+                        self.pak_name
+                    )
+                })?;
+            builder.add_file(normalize_pak_path(target), data);
+        }
+
+        let bytes = builder.build_bytes()?;
+        Ok((filename, bytes, self.assets.len()))
+    }
+}
+
+fn apply_pak_byte_patch(buf: &[u8], patch: &PakBytePatch) -> Result<Vec<u8>, String> {
+    let (orig, repl, expected) = match patch {
+        PakBytePatch::Hex {
+            original_hex,
+            patched_hex,
+            expected_count,
+        } => (decode_hex(original_hex)?, decode_hex(patched_hex)?, *expected_count),
+        PakBytePatch::Utf8 {
+            find_utf8,
+            replace_utf8,
+            expected_count,
+        } => (
+            find_utf8.as_bytes().to_vec(),
+            replace_utf8.as_bytes().to_vec(),
+            *expected_count,
+        ),
+    };
+
+    let hits = find_all(buf, &orig);
+    if hits.len() != expected {
+        return Err(format!(
+            "pak asset replacement expected {expected} match(es), found {}",
+            hits.len()
+        ));
+    }
+
+    let mut out = buf.to_vec();
+    for &off in hits.iter().rev() {
+        if repl.len() == orig.len() {
+            out[off..off + orig.len()].copy_from_slice(&repl);
+        } else {
+            let mut next = Vec::with_capacity(out.len() - orig.len() + repl.len());
+            next.extend_from_slice(&out[..off]);
+            next.extend_from_slice(&repl);
+            next.extend_from_slice(&out[off + orig.len()..]);
+            out = next;
+        }
+    }
+    Ok(out)
 }
 
 /// Portable single-file `.vmod.json` package format for public sharing.
@@ -53,12 +223,28 @@ pub struct VmodPackage {
     /// Fair-play guardrail: disables official leaderboard & speedrun submissions (default: `true`).
     #[serde(default = "default_true")]
     pub uploads_off: bool,
-    /// Declarative recipe compiled dynamically against the user's local cache (recommended).
+    /// Declarative AngelScript recipe compiled dynamically against the user's local cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipe: Option<ModRecipe>,
     /// Pre-compiled `ModSpec` sites (for Rust SDK closure mods).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compiled: Option<ModSpec>,
+    /// Optional declarative `_P.pak` override archives built locally from `VHOLUME-Windows.pak` or custom assets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pak_patches: Vec<PakPatchRecipe>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BuiltPakSummary {
+    pub filename: String,
+    pub size_bytes: usize,
+    pub asset_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedVmod {
+    pub built_cache_mod: Option<BuiltMod>,
+    pub built_paks: Vec<(String, Vec<u8>, usize)>,
 }
 
 impl VmodPackage {
@@ -97,16 +283,16 @@ impl VmodPackage {
             uploads_off,
             recipe: None,
             compiled: Some(built.spec.clone()),
+            pak_patches: Vec::new(),
         }
     }
 
-    /// Compile/verify this `.vmod.json` against a clean vanilla cache.
+    /// Compile and verify the bytecode portion of this `.vmod.json` against a clean vanilla cache.
     pub fn resolve_and_verify(&self, clean_cache: &Cache) -> Result<BuiltMod, String> {
         if let Some(mut rec) = self.recipe.clone() {
             if rec.name.is_empty() {
                 rec.name = self.name.clone();
             }
-            // Respect package-level uploads_off guardrail (enabled if either requests it)
             if self.uploads_off {
                 rec.uploads_off = true;
             }
@@ -129,9 +315,41 @@ impl VmodPackage {
             });
         }
         Err(format!(
-            "vmod '{}' must contain either 'recipe' or 'compiled'",
+            "vmod '{}' has no bytecode 'recipe' or 'compiled' section",
             self.id
         ))
+    }
+
+    /// Resolve and verify BOTH bytecode (`recipe`/`compiled`) AND `pak_patches`.
+    pub fn resolve_full(
+        &self,
+        clean_cache: Option<&Cache>,
+        base_pak: Option<&PakArchive>,
+    ) -> Result<ResolvedVmod, String> {
+        if self.recipe.is_none() && self.compiled.is_none() && self.pak_patches.is_empty() {
+            return Err(format!(
+                "vmod '{}' must contain at least one of 'recipe', 'compiled', or 'pak_patches'",
+                self.id
+            ));
+        }
+
+        let built_cache_mod = if self.recipe.is_some() || self.compiled.is_some() {
+            let cache = clean_cache
+                .ok_or_else(|| format!("vmod '{}' requires PrecompiledScript.Cache", self.id))?;
+            Some(self.resolve_and_verify(cache)?)
+        } else {
+            None
+        };
+
+        let mut built_paks = Vec::new();
+        for pp in &self.pak_patches {
+            built_paks.push(pp.build_pak_bytes(base_pak)?);
+        }
+
+        Ok(ResolvedVmod {
+            built_cache_mod,
+            built_paks,
+        })
     }
 }
 
@@ -144,6 +362,8 @@ pub struct InstalledRecord {
     pub description: String,
     pub uploads_off: bool,
     pub spec: ModSpec,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub installed_paks: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -152,12 +372,14 @@ pub struct ManagerState {
     pub installed: BTreeMap<String, InstalledRecord>,
 }
 
-/// Safe atomic mod manager for installing/uninstalling `.vmod.json` packages with automatic
-/// clean vanilla backup, conflict checking, ref-counted `UploadsOff`, and full VM verification.
+/// Safe atomic mod manager for installing/uninstalling `.vmod.json` packages (both AngelScript
+/// bytecode mods and `_P.pak` override archives) with clean vanilla backup & full VM verification.
 pub struct ModManager {
     pub live_cache: PathBuf,
     pub vanilla_backup: PathBuf,
     pub state_file: PathBuf,
+    pub paks_dir: Option<PathBuf>,
+    pub base_pak: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -166,6 +388,7 @@ pub struct InstallReport {
     pub name: String,
     pub version: String,
     pub sites_applied: usize,
+    pub paks_installed: Vec<BuiltPakSummary>,
     pub uploads_off: bool,
     pub backup_created: bool,
     pub verification: VerifyReport,
@@ -175,6 +398,7 @@ pub struct InstallReport {
 pub struct UninstallReport {
     pub id: String,
     pub name: String,
+    pub paks_removed: Vec<String>,
     pub remaining_mods: usize,
     pub uploads_still_disabled: bool,
     pub verification: VerifyReport,
@@ -186,7 +410,15 @@ impl ModManager {
             live_cache,
             vanilla_backup,
             state_file: state_dir.join("installed_vmods.json"),
+            paks_dir: None,
+            base_pak: None,
         }
+    }
+
+    pub fn with_paks(mut self, paks_dir: PathBuf, base_pak: Option<PathBuf>) -> Self {
+        self.paks_dir = Some(paks_dir);
+        self.base_pak = base_pak;
+        self
     }
 
     pub fn load_state(&self) -> Result<ManagerState, String> {
@@ -211,7 +443,6 @@ impl ModManager {
     }
 
     /// Ensure a verified vanilla backup exists before mutating `live_cache`.
-    /// Returns `true` if a new backup was created.
     pub fn ensure_vanilla_backup(&self) -> Result<bool, String> {
         if self.vanilla_backup.exists() {
             return Ok(false);
@@ -233,12 +464,8 @@ impl ModManager {
         Ok(true)
     }
 
-    /// Install a `.vmod.json` package onto `live_cache` with full conflict checking & VM verification.
+    /// Install a `.vmod.json` package (bytecode sites, `_P.pak` overrides, or both).
     pub fn install(&self, pkg: &VmodPackage) -> Result<InstallReport, String> {
-        let backup_created = self.ensure_vanilla_backup()?;
-        let clean_cache = Cache::open(&self.vanilla_backup)?;
-        let built = pkg.resolve_and_verify(&clean_cache)?;
-
         let mut state = self.load_state()?;
         if state.installed.contains_key(&pkg.id) {
             return Err(format!(
@@ -247,63 +474,162 @@ impl ModManager {
             ));
         }
 
-        // Check byte-level overlap against all already-installed vmods (shared sites allowed)
-        let existing_map: BTreeMap<String, ModSpec> = state
-            .installed
+        let needs_cache = pkg.recipe.is_some() || pkg.compiled.is_some();
+        let backup_created = if needs_cache {
+            self.ensure_vanilla_backup()?
+        } else {
+            false
+        };
+
+        let clean_cache = if needs_cache {
+            Some(Cache::open(&self.vanilla_backup)?)
+        } else {
+            None
+        };
+
+        let needs_base_pak = pkg
+            .pak_patches
             .iter()
-            .map(|(k, rec)| (k.clone(), rec.spec.clone()))
-            .collect();
-        let conflicts = check_mod_overlaps_against_map(&clean_cache, &built.spec, &existing_map);
-        if !conflicts.is_empty() {
-            return Err(format!(
-                "Cannot install '{}': conflicts with installed mod(s):\n  - {}",
-                pkg.id,
-                conflicts.join("\n  - ")
-            ));
+            .any(|p| p.assets.iter().any(|a| a.source_path.is_some()));
+        let base_pak_arc = if needs_base_pak {
+            let bp = self
+                .base_pak
+                .as_ref()
+                .filter(|p| p.exists())
+                .ok_or("Mod references VHOLUME-Windows.pak assets, but base pak was not found")?;
+            Some(PakArchive::open(bp)?)
+        } else {
+            None
+        };
+
+        let resolved = pkg.resolve_full(clean_cache.as_ref(), base_pak_arc.as_ref())?;
+
+        // Check pak filename collisions against already-installed vmods
+        for (fname, _, _) in &resolved.built_paks {
+            for other in state.installed.values() {
+                if other
+                    .installed_paks
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(fname))
+                {
+                    return Err(format!(
+                        "Cannot install '{}': pak '{}' conflicts with already-installed mod '{}'",
+                        pkg.id, fname, other.id
+                    ));
+                }
+            }
         }
 
-        // Apply onto live cache in memory and verify all 2,935 functions before touching disk
-        let live_bytes = fs::read(&self.live_cache)
-            .map_err(|e| format!("read live cache {}: {e}", self.live_cache.display()))?;
-        let patched = apply_sites_in_memory(&live_bytes, &built.spec.sites)?;
-        let vr = verify_bytes(&patched)?;
-        if !vr.verified {
-            return Err(format!(
-                "Post-install VM verification failed ({} issue(s)); live cache untouched: {:?}",
-                vr.issues.len(),
-                &vr.issues[..vr.issues.len().min(5)]
-            ));
+        let (spec, vr) = if let Some(built) = resolved.built_cache_mod {
+            let cache_ref = clean_cache.as_ref().unwrap();
+            let existing_map: BTreeMap<String, ModSpec> = state
+                .installed
+                .iter()
+                .filter(|(_, r)| !r.spec.sites.is_empty())
+                .map(|(k, rec)| (k.clone(), rec.spec.clone()))
+                .collect();
+            let conflicts = check_mod_overlaps_against_map(cache_ref, &built.spec, &existing_map);
+            if !conflicts.is_empty() {
+                return Err(format!(
+                    "Cannot install '{}': conflicts with installed mod(s):\n  - {}",
+                    pkg.id,
+                    conflicts.join("\n  - ")
+                ));
+            }
+
+            let live_bytes = fs::read(&self.live_cache)
+                .map_err(|e| format!("read live cache {}: {e}", self.live_cache.display()))?;
+            let patched = apply_sites_in_memory(&live_bytes, &built.spec.sites)?;
+            let vr = verify_bytes(&patched)?;
+            if !vr.verified {
+                return Err(format!(
+                    "Post-install VM verification failed ({} issue(s)); live cache untouched: {:?}",
+                    vr.issues.len(),
+                    &vr.issues[..vr.issues.len().min(5)]
+                ));
+            }
+            atomic_write(&self.live_cache, &patched)?;
+            (built.spec, vr)
+        } else {
+            let vr = if self.live_cache.exists() {
+                Cache::open(&self.live_cache)?.verify_report()
+            } else {
+                VerifyReport {
+                    size_bytes: 0,
+                    modules: 0,
+                    classes: 0,
+                    functions: 0,
+                    complete: 0,
+                    instructions: 0,
+                    verified: true,
+                    issues: Vec::new(),
+                }
+            };
+            (
+                ModSpec {
+                    name: pkg.name.clone(),
+                    sites: Vec::new(),
+                    after_install: Vec::new(),
+                    after_uninstall: Vec::new(),
+                },
+                vr,
+            )
+        };
+
+        // Write `_P.pak` override files atomically
+        let mut paks_installed = Vec::new();
+        let mut installed_pak_names = Vec::new();
+        if !resolved.built_paks.is_empty() {
+            let pdir = self
+                .paks_dir
+                .as_ref()
+                .ok_or("Mod contains pak_patches, but paks_dir is not configured")?;
+            fs::create_dir_all(pdir).map_err(|e| format!("mkdir {}: {e}", pdir.display()))?;
+            for (fname, bytes, count) in resolved.built_paks {
+                let target = pdir.join(&fname);
+                let tmp = target.with_extension("pak.tmp");
+                fs::write(&tmp, &bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+                fs::rename(&tmp, &target)
+                    .map_err(|e| format!("atomic rename {}: {e}", target.display()))?;
+                paks_installed.push(BuiltPakSummary {
+                    filename: fname.clone(),
+                    size_bytes: bytes.len(),
+                    asset_count: count,
+                });
+                installed_pak_names.push(fname);
+            }
         }
 
-        atomic_write(&self.live_cache, &patched)?;
+        let sites_applied = spec.sites.len();
         state.schema_version = VMOD_SCHEMA_VERSION;
         state.installed.insert(
             pkg.id.clone(),
             InstalledRecord {
                 id: pkg.id.clone(),
-                name: built.spec.name.clone(),
+                name: spec.name.clone(),
                 version: pkg.version.clone(),
                 author: pkg.author.clone(),
                 description: pkg.description.clone(),
-                uploads_off: pkg.uploads_off,
-                spec: built.spec.clone(),
+                uploads_off: pkg.uploads_off && sites_applied > 0,
+                spec,
+                installed_paks: installed_pak_names,
             },
         );
         self.save_state(&state)?;
 
         Ok(InstallReport {
             id: pkg.id.clone(),
-            name: built.spec.name,
+            name: pkg.name.clone(),
             version: pkg.version.clone(),
-            sites_applied: built.spec.sites.len(),
+            sites_applied,
+            paks_installed,
             uploads_off: pkg.uploads_off,
             backup_created,
             verification: vr,
         })
     }
 
-    /// Uninstall a previously installed `.vmod.json` mod by `id` (or `name`), keeping shared
-    /// `UploadsOff` guards active as long as any remaining installed mod requires them.
+    /// Uninstall a previously installed `.vmod.json` mod (reverts bytecode sites & deletes owned `_P.pak` files).
     pub fn uninstall(&self, id_or_name: &str) -> Result<UninstallReport, String> {
         let mut state = self.load_state()?;
         let key = if state.installed.contains_key(id_or_name) {
@@ -318,7 +644,6 @@ impl ModManager {
         };
         let removed = state.installed.remove(&key).unwrap();
 
-        // Check whether any remaining mod still owns each shared site
         let shared_still_needed: std::collections::HashSet<String> = state
             .installed
             .values()
@@ -335,47 +660,92 @@ impl ModManager {
             .cloned()
             .collect();
 
-        let live_bytes = fs::read(&self.live_cache)
-            .map_err(|e| format!("read live cache {}: {e}", self.live_cache.display()))?;
-        let reverted = revert_sites_in_memory(&live_bytes, &sites_to_revert)?;
-        let vr = verify_bytes(&reverted)?;
-        if !vr.verified {
-            return Err(format!(
-                "Post-uninstall VM verification failed ({} issue(s)); live cache untouched",
-                vr.issues.len()
-            ));
+        let vr = if !sites_to_revert.is_empty() {
+            let live_bytes = fs::read(&self.live_cache)
+                .map_err(|e| format!("read live cache {}: {e}", self.live_cache.display()))?;
+            let reverted = revert_sites_in_memory(&live_bytes, &sites_to_revert)?;
+            let vr = verify_bytes(&reverted)?;
+            if !vr.verified {
+                return Err(format!(
+                    "Post-uninstall VM verification failed ({} issue(s)); live cache untouched",
+                    vr.issues.len()
+                ));
+            }
+            atomic_write(&self.live_cache, &reverted)?;
+            vr
+        } else if self.live_cache.exists() {
+            Cache::open(&self.live_cache)?.verify_report()
+        } else {
+            VerifyReport {
+                size_bytes: 0,
+                modules: 0,
+                classes: 0,
+                functions: 0,
+                complete: 0,
+                instructions: 0,
+                verified: true,
+                issues: Vec::new(),
+            }
+        };
+
+        let mut paks_removed = Vec::new();
+        if let Some(ref pdir) = self.paks_dir {
+            for fname in &removed.installed_paks {
+                let p = pdir.join(fname);
+                if p.exists() {
+                    fs::remove_file(&p)
+                        .map_err(|e| format!("remove {}: {e}", p.display()))?;
+                    paks_removed.push(fname.clone());
+                }
+            }
         }
 
-        atomic_write(&self.live_cache, &reverted)?;
         self.save_state(&state)?;
 
         Ok(UninstallReport {
             id: removed.id,
             name: removed.name,
+            paks_removed,
             remaining_mods: state.installed.len(),
             uploads_still_disabled: !shared_still_needed.is_empty(),
             verification: vr,
         })
     }
 
-    /// Restore `live_cache` cleanly from the verified vanilla backup and clear `.vmod.json` state.
+    /// Restore `live_cache` cleanly from the verified vanilla backup and remove all `_P.pak` files
+    /// installed by `vholume-mod-api`.
     pub fn restore_vanilla(&self) -> Result<VerifyReport, String> {
-        if !self.vanilla_backup.exists() {
+        let state = self.load_state()?;
+        if let Some(ref pdir) = self.paks_dir {
+            for rec in state.installed.values() {
+                for fname in &rec.installed_paks {
+                    let p = pdir.join(fname);
+                    if p.exists() {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+            }
+        }
+
+        let vr = if self.vanilla_backup.exists() {
+            let data = fs::read(&self.vanilla_backup)
+                .map_err(|e| format!("read backup {}: {e}", self.vanilla_backup.display()))?;
+            let vr = verify_bytes(&data)?;
+            if !vr.verified {
+                return Err(format!(
+                    "Vanilla backup failed VM verification ({} issue(s))",
+                    vr.issues.len()
+                ));
+            }
+            atomic_write(&self.live_cache, &data)?;
+            vr
+        } else {
             return Err(format!(
                 "Vanilla backup not found at {}",
                 self.vanilla_backup.display()
             ));
-        }
-        let data = fs::read(&self.vanilla_backup)
-            .map_err(|e| format!("read backup {}: {e}", self.vanilla_backup.display()))?;
-        let vr = verify_bytes(&data)?;
-        if !vr.verified {
-            return Err(format!(
-                "Vanilla backup failed VM verification ({} issue(s))",
-                vr.issues.len()
-            ));
-        }
-        atomic_write(&self.live_cache, &data)?;
+        };
+
         let empty = ManagerState {
             schema_version: VMOD_SCHEMA_VERSION,
             installed: BTreeMap::new(),

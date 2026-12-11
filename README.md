@@ -15,14 +15,15 @@ Manually hex-patching Unreal Engine 5.4 AngelScript `PrecompiledScript.Cache` fi
 - **Full Bytecode Verifier**: every build, install, and uninstall verifies all **120 modules / 2,935+ functions** in memory (~8 ms) before writing a single byte to disk via atomic rename.
 - **Portable `.vmod.json` Packages**: share tiny declarative recipes (bytecode hooks, constant patches, and/or `_P.pak` asset overrides) on GitHub/Nexus/Thunderstore that compile fresh against the player's own game build—and automatically back up vanilla `PrecompiledScript.Cache` on first install.
 - **Full UE 5.4 `.pak` Modding Engine** (`PakArchive` & `PakBuilder`): stream-index the 5.7 GB `VHOLUME-Windows.pak` in ~20 ms, extract Oodle/Zlib/uncompressed assets, apply verified byte/UTF-8 patches, and pack valid v11 `_P.pak` override archives with FNV1a-64 `PathHashIndex` and SHA-1 hashes.
-- **1-Command Update Porting**: `diff` and `port-catalog` automatically map old→new pointers and detect shifted class property offsets after VHOLUME patches.
+- **Transactional Mod Safety**: `ModManager` blocks installs/uninstalls while VHOLUME is running (override with `--force`), acquires an exclusive `write.lock`, saves a pre-write `last_backup.cache` snapshot, and rolls back `_P.pak` + cache writes on mid-operation failure.
+- **1-Command Update Porting**: `diff` and `port-catalog` automatically map old→new pointers, type IDs, and AngelScript function IDs across VHOLUME patches—supporting both standard `ModSpec` map catalogs (`mod_map_v1`) and offset-pinned `catalog.json` schemas (`offset_pinned_v2`).
 - **Language-Agnostic HTTP JSON API**: build mods from Python, JavaScript/TypeScript, Go, C#, PowerShell, or web UIs via `http://127.0.0.1:7780/api/...`.
 
 ---
 
 ## Installation & Quick Start
 
-Build from source (requires Rust 1.75+):
+Build from source (requires Rust 1.89+):
 ```bash
 cargo build --release
 ```

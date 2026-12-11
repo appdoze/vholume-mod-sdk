@@ -59,6 +59,6 @@ pub use steam::{
     resolve_pak_path, VholumeInstall, VHOLUME_APP_ID,
 };
 pub use vmod::{
-    BuiltPakSummary, InstallReport, InstalledRecord, ManagerState, ModManager, PakAssetPatch,
-    PakBytePatch, PakPatchRecipe, ResolvedVmod, UninstallReport, VmodPackage,
+    ensure_game_closed, BuiltPakSummary, InstallReport, InstalledRecord, ManagerState, ModManager,
+    PakAssetPatch, PakBytePatch, PakPatchRecipe, ResolvedVmod, UninstallReport, VmodPackage,
 };

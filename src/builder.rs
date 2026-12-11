@@ -1161,19 +1161,375 @@ fn translate_code_refs(
     out
 }
 
+struct PortContext<'a> {
+    old: &'a Cache,
+    new: &'a Cache,
+    ptr_map: HashMap<u64, u64>,
+    tid_map: HashMap<u32, u32>,
+    fid_map: HashMap<u32, u32>,
+    new_func_idx: HashMap<(String, String), &'a crate::cache::ScriptFunc>,
+}
+
+struct PortedSite {
+    new_start: usize,
+    original: Vec<u8>,
+    patched: Vec<u8>,
+    kept: bool,
+}
+
+fn port_one_site(
+    ctx: &PortContext<'_>,
+    label: &str,
+    orig: &[u8],
+    pat: &[u8],
+    exp: usize,
+    hint_old_start: Option<usize>,
+) -> Result<PortedSite, String> {
+    // Fast path for map-based catalogs (no pinned offset): verbatim match in new cache.
+    if hint_old_start.is_none() && orig.len() == pat.len() {
+        let nh = find_all(&ctx.new.bytes, orig);
+        if nh.len() == exp {
+            let n_pat = translate_code_refs(pat, &ctx.ptr_map, &ctx.tid_map, &ctx.fid_map, 4);
+            return Ok(PortedSite {
+                new_start: nh[0],
+                original: orig.to_vec(),
+                patched: n_pat,
+                kept: true,
+            });
+        }
+    }
+
+    // Locate the site in the old cache (pinned offset when available, otherwise unique/exp search).
+    let old_pos = if let Some(start) = hint_old_start {
+        if ctx.old.bytes.get(start..start + orig.len()) == Some(orig) {
+            start
+        } else {
+            let oh = find_all(&ctx.old.bytes, orig);
+            if oh.len() == 1 {
+                oh[0]
+            } else {
+                return Err(format!(
+                    "{label}: original bytes do not match old cache at offset {start} (fallback hits={})",
+                    oh.len()
+                ));
+            }
+        }
+    } else {
+        let oh = find_all(&ctx.old.bytes, orig);
+        if oh.len() != exp {
+            return Err(format!("{label}: old_hits={} != exp={exp}", oh.len()));
+        }
+        oh[0]
+    };
+
+    // Table header sites: FuncRefTable / FuncIdTable
+    if old_pos == ctx.old.func_refs_pos || old_pos == ctx.old.func_ids_pos {
+        let n_base = if old_pos == ctx.old.func_refs_pos {
+            ctx.new.func_refs_pos
+        } else {
+            ctx.new.func_ids_pos
+        };
+        if n_base + orig.len() > ctx.new.bytes.len() {
+            return Err(format!("{label}: FuncTable out of bounds"));
+        }
+        let n_orig = ctx.new.bytes[n_base..n_base + orig.len()].to_vec();
+        let old_cnt = u32::from_le_bytes(orig[0..4].try_into().unwrap());
+        let old_pat_cnt = u32::from_le_bytes(pat[0..4].try_into().unwrap());
+        let new_cnt = u32::from_le_bytes(n_orig[0..4].try_into().unwrap());
+        let delta_cnt = old_pat_cnt.saturating_sub(old_cnt);
+        let tail_len = orig.len().saturating_sub(4);
+        let inserted_raw = &pat[4..pat.len().saturating_sub(tail_len)];
+        let inserted = if old_pos == ctx.old.func_refs_pos {
+            translate_u64s(inserted_raw, &ctx.ptr_map, 1)
+        } else {
+            inserted_raw.to_vec()
+        };
+        let mut n_pat = (new_cnt + delta_cnt).to_le_bytes().to_vec();
+        n_pat.extend_from_slice(&inserted);
+        n_pat.extend_from_slice(&n_orig[4..]);
+        if hint_old_start.is_none() && find_all(&ctx.new.bytes, &n_orig).len() != exp {
+            return Err(format!("{label}: FuncTable mismatch"));
+        }
+        let kept = n_base == old_pos && n_orig == orig && n_pat == pat;
+        return Ok(PortedSite {
+            new_start: n_base,
+            original: n_orig,
+            patched: n_pat,
+            kept,
+        });
+    }
+
+    // Table header site: PropRefTable
+    if old_pos == ctx.old.prop_refs_pos {
+        let n_base = ctx.new.prop_refs_pos;
+        if n_base + orig.len() > ctx.new.bytes.len() {
+            return Err(format!("{label}: PropRefTable out of bounds"));
+        }
+        let n_orig = ctx.new.bytes[n_base..n_base + orig.len()].to_vec();
+        let old_cnt = u32::from_le_bytes(orig[0..4].try_into().unwrap());
+        let old_pat_cnt = u32::from_le_bytes(pat[0..4].try_into().unwrap());
+        let new_cnt = u32::from_le_bytes(n_orig[0..4].try_into().unwrap());
+        let delta_cnt = old_pat_cnt.saturating_sub(old_cnt);
+        let tail_len = orig.len().saturating_sub(4);
+        let inserted_raw = &pat[4..pat.len().saturating_sub(tail_len)];
+        let inserted =
+            translate_code_refs(inserted_raw, &ctx.ptr_map, &ctx.tid_map, &ctx.fid_map, 1);
+        let mut n_pat = (new_cnt + delta_cnt).to_le_bytes().to_vec();
+        n_pat.extend_from_slice(&inserted);
+        n_pat.extend_from_slice(&n_orig[4..]);
+        if hint_old_start.is_none() && find_all(&ctx.new.bytes, &n_orig).len() != exp {
+            return Err(format!("{label}: PropRefTable mismatch"));
+        }
+        let kept = n_base == old_pos && n_orig == orig && n_pat == pat;
+        return Ok(PortedSite {
+            new_start: n_base,
+            original: n_orig,
+            patched: n_pat,
+            kept,
+        });
+    }
+
+    // GlobalRefs region
+    if old_pos >= ctx.old.global_refs_pos && old_pos < ctx.old.static_names_pos {
+        let n_orig = translate_u64s(orig, &ctx.ptr_map, 1);
+        let n_pat = translate_u64s(pat, &ctx.ptr_map, 1);
+        if hint_old_start.is_some() {
+            let region = &ctx.new.bytes[ctx.new.global_refs_pos..ctx.new.static_names_pos];
+            let hits = find_all(region, &n_orig);
+            if hits.is_empty() {
+                return Err(format!("{label}: GlobalRef mismatch in new cache"));
+            }
+            let expected_rel = old_pos - ctx.old.global_refs_pos;
+            let best_rel = *hits
+                .iter()
+                .min_by_key(|&&h| h.abs_diff(expected_rel))
+                .unwrap();
+            let n_pos = ctx.new.global_refs_pos + best_rel;
+            let kept = n_pos == old_pos && n_orig == orig && n_pat == pat;
+            return Ok(PortedSite {
+                new_start: n_pos,
+                original: n_orig,
+                patched: n_pat,
+                kept,
+            });
+        } else {
+            let nh = find_all(&ctx.new.bytes, &n_orig);
+            if nh.len() == exp {
+                return Ok(PortedSite {
+                    new_start: nh[0],
+                    original: n_orig,
+                    patched: n_pat,
+                    kept: false,
+                });
+            }
+            return Err(format!("{label}: GlobalRef mismatch"));
+        }
+    }
+
+    // Function bytecode / record site
+    let Some(fo) = ctx
+        .old
+        .funcs
+        .iter()
+        .find(|f| f.rec_start <= old_pos && old_pos < f.rec_end)
+    else {
+        return Err(format!("{label}: outside function records"));
+    };
+    let Some(&fn_) = ctx.new_func_idx.get(&(fo.module.clone(), fo.full_name())) else {
+        return Err(format!(
+            "{label}: function {} missing in new cache",
+            fo.full_name()
+        ));
+    };
+    let rel = old_pos as isize - fo.code_pos as isize;
+    let delta_bytes = (fn_.words as isize - fo.words as isize) * 4;
+    let n_pos = if fo.words == fn_.words {
+        (fn_.code_pos as isize + rel) as usize
+    } else {
+        let c1 = (fn_.code_pos as isize + rel + delta_bytes) as usize;
+        let c0 = (fn_.code_pos as isize + rel) as usize;
+        let score = |off: usize| -> usize {
+            ctx.new
+                .bytes
+                .get(off..off + orig.len())
+                .map(|b| b.iter().zip(orig).filter(|(x, y)| x == y).count())
+                .unwrap_or(0)
+        };
+        if score(c1) >= score(c0) {
+            c1
+        } else {
+            c0
+        }
+    };
+    if n_pos + orig.len() > ctx.new.bytes.len() {
+        return Err(format!("{label}: out of bounds"));
+    }
+    let n_orig = ctx.new.bytes[n_pos..n_pos + orig.len()].to_vec();
+    let n_pat = if pat.len() > orig.len() {
+        let mut np = translate_code_refs(pat, &ctx.ptr_map, &ctx.tid_map, &ctx.fid_map, 4);
+        let fid_rel = fo.fid_pos as isize - old_pos as isize;
+        if fid_rel == (orig.len() as isize - 4) && np.len() >= 4 {
+            let tail = np.len() - 4;
+            np[tail..].copy_from_slice(&fn_.id.to_le_bytes());
+        }
+        np
+    } else {
+        let patch_mask: Vec<usize> = (0..orig.len()).filter(|&i| orig[i] != pat[i]).collect();
+        let reloc_mask: HashSet<usize> =
+            (0..orig.len()).filter(|&i| orig[i] != n_orig[i]).collect();
+        if !patch_mask.iter().any(|i| reloc_mask.contains(i)) {
+            let pat_translated =
+                translate_code_refs(pat, &ctx.ptr_map, &ctx.tid_map, &ctx.fid_map, 4);
+            let mut np = n_orig.clone();
+            for i in patch_mask {
+                np[i] = pat_translated[i];
+            }
+            np
+        } else {
+            translate_code_refs(pat, &ctx.ptr_map, &ctx.tid_map, &ctx.fid_map, 4)
+        }
+    };
+    if hint_old_start.is_none() && find_all(&ctx.new.bytes, &n_orig).len() != exp {
+        return Err(format!("{label}: ported original hits != {exp}"));
+    }
+    let kept = n_pos == old_pos && n_orig == orig && n_pat == pat;
+    Ok(PortedSite {
+        new_start: n_pos,
+        original: n_orig,
+        patched: n_pat,
+        kept,
+    })
+}
+
 /// Automatically port a JSON mod catalog from an older game cache to a newer game cache.
+///
+/// Supports both:
+/// - **Map schema (`mod_map_v1`)**: `{ "<ModName>": { "name": "...", "sites": [...] } }`
+/// - **Offset-pinned schema (`offset_pinned_v2`)**: `{ "mods": [...], "sites": [{ "owner", "key", "start", "original", "patched" }], ... }`
 pub fn port_catalog(
     old: &Cache,
     new: &Cache,
     catalog_path: impl AsRef<Path>,
     out_path: Option<&Path>,
 ) -> Result<Value, String> {
-    let ptr_map = old.build_bijection(new);
     let (tid_map, fid_map) = build_tid_and_fid_maps(old, new);
-    let new_func_idx = build_func_index(new);
+    let ctx = PortContext {
+        old,
+        new,
+        ptr_map: old.build_bijection(new),
+        tid_map,
+        fid_map,
+        new_func_idx: build_func_index(new),
+    };
     let raw = fs::read_to_string(catalog_path.as_ref()).map_err(|e| format!("read catalog: {e}"))?;
+    let trimmed = raw.trim_start_matches('\u{feff}');
+    let mut doc: Value = serde_json::from_str(trimmed).map_err(|e| format!("parse catalog: {e}"))?;
+
+    // Detect offset-pinned catalog.json schema (`mods` array + `sites` array)
+    let is_offset_pinned = doc.get("mods").is_some_and(|v| v.is_array())
+        && doc.get("sites").is_some_and(|v| v.is_array());
+
+    if is_offset_pinned {
+        let mods_count = doc["mods"].as_array().map(|a| a.len()).unwrap_or(0);
+        let sites_arr = doc
+            .get_mut("sites")
+            .and_then(|v| v.as_array_mut())
+            .ok_or("catalog 'sites' must be an array")?;
+
+        let mut ported = 0usize;
+        let mut kept = 0usize;
+        let mut failed: Vec<String> = Vec::new();
+        let mut ranges: Vec<(usize, usize, String)> = Vec::with_capacity(sites_arr.len());
+
+        for (idx, site_val) in sites_arr.iter_mut().enumerate() {
+            let owner = site_val
+                .get("owner")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let key = site_val
+                .get("key")
+                .and_then(|v| v.as_str())
+                .unwrap_or("site")
+                .to_string();
+            let Some(old_start) = site_val.get("start").and_then(|v| v.as_u64()) else {
+                failed.push(format!("{owner}.{key}[{idx}]: missing numeric 'start'"));
+                continue;
+            };
+            let Some(orig_hex) = site_val.get("original").and_then(|v| v.as_str()) else {
+                failed.push(format!("{owner}.{key}[{idx}]: missing 'original'"));
+                continue;
+            };
+            let Some(pat_hex) = site_val.get("patched").and_then(|v| v.as_str()) else {
+                failed.push(format!("{owner}.{key}[{idx}]: missing 'patched'"));
+                continue;
+            };
+            let orig = match decode_hex(orig_hex) {
+                Ok(b) => b,
+                Err(e) => {
+                    failed.push(format!("{owner}.{key}@{old_start}: invalid original hex: {e}"));
+                    continue;
+                }
+            };
+            let pat = match decode_hex(pat_hex) {
+                Ok(b) => b,
+                Err(e) => {
+                    failed.push(format!("{owner}.{key}@{old_start}: invalid patched hex: {e}"));
+                    continue;
+                }
+            };
+            let label = format!("{owner}.{key}@{old_start}");
+            match port_one_site(&ctx, &label, &orig, &pat, 1, Some(old_start as usize)) {
+                Ok(ps) => {
+                    ranges.push((ps.new_start, ps.new_start + ps.original.len(), label));
+                    if let Some(obj) = site_val.as_object_mut() {
+                        obj.insert("start".into(), json!(ps.new_start));
+                        obj.insert("original".into(), json!(encode_hex(&ps.original)));
+                        obj.insert("patched".into(), json!(encode_hex(&ps.patched)));
+                    }
+                    if ps.kept {
+                        kept += 1;
+                    } else {
+                        ported += 1;
+                    }
+                }
+                Err(e) => failed.push(e),
+            }
+        }
+
+        // Keep offset-pinned sites sorted by ascending `start` and enforce zero overlaps
+        sites_arr.sort_by_key(|v| v.get("start").and_then(|s| s.as_u64()).unwrap_or(u64::MAX));
+        ranges.sort_by_key(|r| r.0);
+        for w in ranges.windows(2) {
+            if w[0].1 > w[1].0 {
+                failed.push(format!(
+                    "byte overlap after port: {} [{}..{}) overlaps {} [{}..{})",
+                    w[0].2, w[0].0, w[0].1, w[1].2, w[1].0, w[1].1
+                ));
+            }
+        }
+
+        if let Some(op) = out_path {
+            if failed.is_empty() {
+                let out = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())? + "\n";
+                fs::write(op, out).map_err(|e| format!("write {}: {e}", op.display()))?;
+            }
+        }
+
+        return Ok(json!({
+            "schema": "offset_pinned_v2",
+            "mods": mods_count,
+            "sites_kept": kept,
+            "sites_ported": ported,
+            "sites_failed": failed.len(),
+            "failures": failed,
+            "wrote_output": failed.is_empty() && out_path.is_some(),
+        }));
+    }
+
+    // Standard ModSpec map schema (`mod_map_v1`)
     let mut catalog: BTreeMap<String, ModSpec> =
-        serde_json::from_str(&raw).map_err(|e| format!("parse catalog: {e}"))?;
+        serde_json::from_value(doc).map_err(|e| format!("parse catalog: {e}"))?;
 
     let mut ported = 0usize;
     let mut kept = 0usize;
@@ -1186,131 +1542,19 @@ pub fn port_catalog(
             let exp = s.expected_count;
             s.legacy.clear();
 
-            if orig.len() == pat.len() && find_all(&new.bytes, &orig).len() == exp {
-                s.patched = encode_hex(&translate_code_refs(&pat, &ptr_map, &tid_map, &fid_map, 4));
-                kept += 1;
-                continue;
-            }
-            let oh = find_all(&old.bytes, &orig);
-            if oh.len() != exp {
-                failed.push(format!("{mname}.{}: old_hits={} != exp={exp}", s.name, oh.len()));
-                continue;
-            }
-            if oh[0] == old.func_refs_pos || oh[0] == old.func_ids_pos {
-                let n_base = if oh[0] == old.func_refs_pos {
-                    new.func_refs_pos
-                } else {
-                    new.func_ids_pos
-                };
-                let n_orig = new.bytes[n_base..n_base + orig.len()].to_vec();
-                let old_cnt = u32::from_le_bytes(orig[0..4].try_into().unwrap());
-                let old_pat_cnt = u32::from_le_bytes(pat[0..4].try_into().unwrap());
-                let new_cnt = u32::from_le_bytes(n_orig[0..4].try_into().unwrap());
-                let delta_cnt = old_pat_cnt.saturating_sub(old_cnt);
-                let tail_len = orig.len().saturating_sub(4);
-                let inserted_raw = &pat[4..pat.len().saturating_sub(tail_len)];
-                let inserted = if oh[0] == old.func_refs_pos {
-                    translate_u64s(inserted_raw, &ptr_map, 1)
-                } else {
-                    inserted_raw.to_vec()
-                };
-                let mut n_pat = (new_cnt + delta_cnt).to_le_bytes().to_vec();
-                n_pat.extend_from_slice(&inserted);
-                n_pat.extend_from_slice(&n_orig[4..]);
-                if find_all(&new.bytes, &n_orig).len() == exp {
-                    s.original = encode_hex(&n_orig);
-                    s.patched = encode_hex(&n_pat);
-                    ported += 1;
-                } else {
-                    failed.push(format!("{mname}.{}: FuncTable mismatch", s.name));
-                }
-                continue;
-            }
-            if oh[0] == old.prop_refs_pos {
-                let n_orig = new.bytes[new.prop_refs_pos..new.prop_refs_pos + orig.len()].to_vec();
-                let old_cnt = u32::from_le_bytes(orig[0..4].try_into().unwrap());
-                let old_pat_cnt = u32::from_le_bytes(pat[0..4].try_into().unwrap());
-                let new_cnt = u32::from_le_bytes(n_orig[0..4].try_into().unwrap());
-                let delta_cnt = old_pat_cnt.saturating_sub(old_cnt);
-                let tail_len = orig.len().saturating_sub(4);
-                let inserted_raw = &pat[4..pat.len().saturating_sub(tail_len)];
-                let inserted = translate_code_refs(inserted_raw, &ptr_map, &tid_map, &fid_map, 1);
-                let mut n_pat = (new_cnt + delta_cnt).to_le_bytes().to_vec();
-                n_pat.extend_from_slice(&inserted);
-                n_pat.extend_from_slice(&n_orig[4..]);
-                if find_all(&new.bytes, &n_orig).len() == exp {
-                    s.original = encode_hex(&n_orig);
-                    s.patched = encode_hex(&n_pat);
-                    ported += 1;
-                } else { failed.push(format!("{mname}.{}: PropRefTable mismatch", s.name)); }
-                continue;
-            }
-            if oh[0] >= old.global_refs_pos && oh[0] < old.static_names_pos {
-                let n_orig = translate_u64s(&orig, &ptr_map, 1);
-                let n_pat = translate_u64s(&pat, &ptr_map, 1);
-                if find_all(&new.bytes, &n_orig).len() == exp {
-                    s.original = encode_hex(&n_orig);
-                    s.patched = encode_hex(&n_pat);
-                    ported += 1;
-                } else { failed.push(format!("{mname}.{}: GlobalRef mismatch", s.name)); }
-                continue;
-            }
-            let Some(fo) = old.funcs.iter().find(|f| f.rec_start <= oh[0] && oh[0] < f.rec_end) else {
-                failed.push(format!("{mname}.{}: outside function records", s.name));
-                continue;
-            };
-            let Some(&fn_) = new_func_idx.get(&(fo.module.clone(), fo.full_name())) else {
-                failed.push(format!("{mname}.{}: function {} missing in new cache", s.name, fo.full_name()));
-                continue;
-            };
-            let rel = oh[0] as isize - fo.code_pos as isize;
-            let delta_bytes = (fn_.words as isize - fo.words as isize) * 4;
-            let n_pos = if fo.words == fn_.words {
-                (fn_.code_pos as isize + rel) as usize
-            } else {
-                let c1 = (fn_.code_pos as isize + rel + delta_bytes) as usize;
-                let c0 = (fn_.code_pos as isize + rel) as usize;
-                let score = |off: usize| -> usize {
-                    new.bytes.get(off..off + orig.len())
-                        .map(|b| b.iter().zip(&orig).filter(|(x, y)| x == y).count())
-                        .unwrap_or(0)
-                };
-                if score(c1) >= score(c0) { c1 } else { c0 }
-            };
-            if n_pos + orig.len() > new.bytes.len() {
-                failed.push(format!("{mname}.{}: out of bounds", s.name));
-                continue;
-            }
-            let n_orig = new.bytes[n_pos..n_pos + orig.len()].to_vec();
-            let n_pat = if pat.len() > orig.len() {
-                let mut np = translate_code_refs(&pat, &ptr_map, &tid_map, &fid_map, 4);
-                let fid_rel = fo.fid_pos as isize - oh[0] as isize;
-                if fid_rel == (orig.len() as isize - 4) && np.len() >= 4 {
-                    let tail = np.len() - 4;
-                    np[tail..].copy_from_slice(&fn_.id.to_le_bytes());
-                }
-                np
-            } else {
-                let patch_mask: Vec<usize> = (0..orig.len()).filter(|&i| orig[i] != pat[i]).collect();
-                let reloc_mask: HashSet<usize> = (0..orig.len()).filter(|&i| orig[i] != n_orig[i]).collect();
-                if !patch_mask.iter().any(|i| reloc_mask.contains(i)) {
-                    let pat_translated = translate_code_refs(&pat, &ptr_map, &tid_map, &fid_map, 4);
-                    let mut np = n_orig.clone();
-                    for i in patch_mask {
-                        np[i] = pat_translated[i];
+            let label = format!("{mname}.{}", s.name);
+            match port_one_site(&ctx, &label, &orig, &pat, exp, None) {
+                Ok(ps) => {
+                    s.original = encode_hex(&ps.original);
+                    s.patched = encode_hex(&ps.patched);
+                    if ps.kept {
+                        kept += 1;
+                    } else {
+                        ported += 1;
                     }
-                    np
-                } else {
-                    translate_code_refs(&pat, &ptr_map, &tid_map, &fid_map, 4)
                 }
-            };
-            if find_all(&new.bytes, &n_orig).len() != exp {
-                failed.push(format!("{mname}.{}: ported original hits != {exp}", s.name));
-                continue;
+                Err(e) => failed.push(e),
             }
-            s.original = encode_hex(&n_orig);
-            s.patched = encode_hex(&n_pat);
-            ported += 1;
         }
     }
 
@@ -1322,6 +1566,7 @@ pub fn port_catalog(
     }
 
     Ok(json!({
+        "schema": "mod_map_v1",
         "mods": catalog.len(),
         "sites_kept": kept,
         "sites_ported": ported,

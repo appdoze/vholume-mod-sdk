@@ -373,13 +373,15 @@ pub struct ManagerState {
 }
 
 /// Safe atomic mod manager for installing/uninstalling `.vmod.json` packages (both AngelScript
-/// bytecode mods and `_P.pak` override archives) with clean vanilla backup & full VM verification.
+/// bytecode mods and `_P.pak` override archives) with running-game check, exclusive write lock,
+/// clean vanilla backup, pre-write snapshot, multi-file rollback & full VM verification.
 pub struct ModManager {
     pub live_cache: PathBuf,
     pub vanilla_backup: PathBuf,
     pub state_file: PathBuf,
     pub paks_dir: Option<PathBuf>,
     pub base_pak: Option<PathBuf>,
+    pub check_game_running: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -412,6 +414,7 @@ impl ModManager {
             state_file: state_dir.join("installed_vmods.json"),
             paks_dir: None,
             base_pak: None,
+            check_game_running: true,
         }
     }
 
@@ -419,6 +422,41 @@ impl ModManager {
         self.paks_dir = Some(paks_dir);
         self.base_pak = base_pak;
         self
+    }
+
+    /// Enable or disable the running-game safety guard (enabled by default).
+    pub fn with_game_running_check(mut self, enabled: bool) -> Self {
+        self.check_game_running = enabled;
+        self
+    }
+
+    fn acquire_write_lock(&self) -> Result<fs::File, String> {
+        let dir = self
+            .state_file
+            .parent()
+            .ok_or("invalid state_file path")?;
+        fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+        let lock_path = dir.join("write.lock");
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| format!("open {}: {e}", lock_path.display()))?;
+        file.try_lock().map_err(|_| {
+            format!(
+                "Another vholume-mod-api process holds {}. Wait for it to finish.",
+                lock_path.display()
+            )
+        })?;
+        Ok(file)
+    }
+
+    fn save_last_snapshot(&self, live_bytes: &[u8]) {
+        if let Some(dir) = self.state_file.parent() {
+            let _ = fs::create_dir_all(dir);
+            let _ = fs::write(dir.join("last_backup.cache"), live_bytes);
+        }
     }
 
     pub fn load_state(&self) -> Result<ManagerState, String> {
@@ -466,6 +504,10 @@ impl ModManager {
 
     /// Install a `.vmod.json` package (bytecode sites, `_P.pak` overrides, or both).
     pub fn install(&self, pkg: &VmodPackage) -> Result<InstallReport, String> {
+        if self.check_game_running {
+            ensure_game_closed()?;
+        }
+        let _lock = self.acquire_write_lock()?;
         let mut state = self.load_state()?;
         if state.installed.contains_key(&pkg.id) {
             return Err(format!(
@@ -520,7 +562,7 @@ impl ModManager {
             }
         }
 
-        let (spec, vr) = if let Some(built) = resolved.built_cache_mod {
+        let (spec, vr, pending_cache_write, prev_live_bytes) = if let Some(built) = resolved.built_cache_mod {
             let cache_ref = clean_cache.as_ref().unwrap();
             let existing_map: BTreeMap<String, ModSpec> = state
                 .installed
@@ -548,8 +590,7 @@ impl ModManager {
                     &vr.issues[..vr.issues.len().min(5)]
                 ));
             }
-            atomic_write(&self.live_cache, &patched)?;
-            (built.spec, vr)
+            (built.spec, vr, Some(patched), Some(live_bytes))
         } else {
             let vr = if self.live_cache.exists() {
                 Cache::open(&self.live_cache)?.verify_report()
@@ -573,31 +614,52 @@ impl ModManager {
                     after_uninstall: Vec::new(),
                 },
                 vr,
+                None,
+                None,
             )
         };
 
-        // Write `_P.pak` override files atomically
+        // Transactional multi-file commit: stage `_P.pak` files first, then commit cache; roll back on error.
         let mut paks_installed = Vec::new();
         let mut installed_pak_names = Vec::new();
-        if !resolved.built_paks.is_empty() {
-            let pdir = self
-                .paks_dir
-                .as_ref()
-                .ok_or("Mod contains pak_patches, but paks_dir is not configured")?;
-            fs::create_dir_all(pdir).map_err(|e| format!("mkdir {}: {e}", pdir.display()))?;
-            for (fname, bytes, count) in resolved.built_paks {
-                let target = pdir.join(&fname);
-                let tmp = target.with_extension("pak.tmp");
-                fs::write(&tmp, &bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-                fs::rename(&tmp, &target)
-                    .map_err(|e| format!("atomic rename {}: {e}", target.display()))?;
-                paks_installed.push(BuiltPakSummary {
-                    filename: fname.clone(),
-                    size_bytes: bytes.len(),
-                    asset_count: count,
-                });
-                installed_pak_names.push(fname);
+        let mut written_pak_paths: Vec<PathBuf> = Vec::new();
+
+        let commit_result: Result<(), String> = (|| {
+            if !resolved.built_paks.is_empty() {
+                let pdir = self
+                    .paks_dir
+                    .as_ref()
+                    .ok_or("Mod contains pak_patches, but paks_dir is not configured")?;
+                fs::create_dir_all(pdir).map_err(|e| format!("mkdir {}: {e}", pdir.display()))?;
+                for (fname, bytes, count) in resolved.built_paks {
+                    let target = pdir.join(&fname);
+                    let tmp = target.with_extension("pak.tmp");
+                    fs::write(&tmp, &bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+                    fs::rename(&tmp, &target)
+                        .map_err(|e| format!("atomic rename {}: {e}", target.display()))?;
+                    written_pak_paths.push(target);
+                    paks_installed.push(BuiltPakSummary {
+                        filename: fname.clone(),
+                        size_bytes: bytes.len(),
+                        asset_count: count,
+                    });
+                    installed_pak_names.push(fname);
+                }
             }
+            if let Some(ref patched) = pending_cache_write {
+                if let Some(ref prev) = prev_live_bytes {
+                    self.save_last_snapshot(prev);
+                }
+                atomic_write(&self.live_cache, patched)?;
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = commit_result {
+            for p in written_pak_paths.iter().rev() {
+                let _ = fs::remove_file(p);
+            }
+            return Err(format!("Install rolled back cleanly: {err}"));
         }
 
         let sites_applied = spec.sites.len();
@@ -631,6 +693,10 @@ impl ModManager {
 
     /// Uninstall a previously installed `.vmod.json` mod (reverts bytecode sites & deletes owned `_P.pak` files).
     pub fn uninstall(&self, id_or_name: &str) -> Result<UninstallReport, String> {
+        if self.check_game_running {
+            ensure_game_closed()?;
+        }
+        let _lock = self.acquire_write_lock()?;
         let mut state = self.load_state()?;
         let key = if state.installed.contains_key(id_or_name) {
             id_or_name.to_string()
@@ -660,7 +726,7 @@ impl ModManager {
             .cloned()
             .collect();
 
-        let vr = if !sites_to_revert.is_empty() {
+        let (vr, prev_live_for_rollback) = if !sites_to_revert.is_empty() {
             let live_bytes = fs::read(&self.live_cache)
                 .map_err(|e| format!("read live cache {}: {e}", self.live_cache.display()))?;
             let reverted = revert_sites_in_memory(&live_bytes, &sites_to_revert)?;
@@ -671,30 +737,44 @@ impl ModManager {
                     vr.issues.len()
                 ));
             }
+            self.save_last_snapshot(&live_bytes);
             atomic_write(&self.live_cache, &reverted)?;
-            vr
+            (vr, Some(live_bytes))
         } else if self.live_cache.exists() {
-            Cache::open(&self.live_cache)?.verify_report()
+            (Cache::open(&self.live_cache)?.verify_report(), None)
         } else {
-            VerifyReport {
-                size_bytes: 0,
-                modules: 0,
-                classes: 0,
-                functions: 0,
-                complete: 0,
-                instructions: 0,
-                verified: true,
-                issues: Vec::new(),
-            }
+            (
+                VerifyReport {
+                    size_bytes: 0,
+                    modules: 0,
+                    classes: 0,
+                    functions: 0,
+                    complete: 0,
+                    instructions: 0,
+                    verified: true,
+                    issues: Vec::new(),
+                },
+                None,
+            )
         };
 
         let mut paks_removed = Vec::new();
+        let mut removed_pak_backups: Vec<(PathBuf, Vec<u8>)> = Vec::new();
         if let Some(ref pdir) = self.paks_dir {
             for fname in &removed.installed_paks {
                 let p = pdir.join(fname);
                 if p.exists() {
-                    fs::remove_file(&p)
-                        .map_err(|e| format!("remove {}: {e}", p.display()))?;
+                    let backup_bytes = fs::read(&p).unwrap_or_default();
+                    if let Err(e) = fs::remove_file(&p) {
+                        for (bp, data) in removed_pak_backups.iter().rev() {
+                            let _ = fs::write(bp, data);
+                        }
+                        if let Some(ref prev) = prev_live_for_rollback {
+                            let _ = atomic_write(&self.live_cache, prev);
+                        }
+                        return Err(format!("Uninstall rolled back cleanly (remove {}): {e}", p.display()));
+                    }
+                    removed_pak_backups.push((p, backup_bytes));
                     paks_removed.push(fname.clone());
                 }
             }
@@ -715,6 +795,10 @@ impl ModManager {
     /// Restore `live_cache` cleanly from the verified vanilla backup and remove all `_P.pak` files
     /// installed by `vholume-mod-api`.
     pub fn restore_vanilla(&self) -> Result<VerifyReport, String> {
+        if self.check_game_running {
+            ensure_game_closed()?;
+        }
+        let _lock = self.acquire_write_lock()?;
         let state = self.load_state()?;
         if let Some(ref pdir) = self.paks_dir {
             for rec in state.installed.values() {
@@ -752,6 +836,44 @@ impl ModManager {
         };
         self.save_state(&empty)?;
         Ok(vr)
+    }
+}
+
+/// Verify VHOLUME is not currently running before mutating game files.
+pub fn ensure_game_closed() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        for image in ["VHOLUME-Win64-Shipping.exe", "VHOLUME.exe"] {
+            let out = std::process::Command::new("tasklist")
+                .args(["/NH", "/FI", &format!("IMAGENAME eq {image}")])
+                .output()
+                .map_err(|e| format!("check running game via tasklist: {e}"))?;
+            let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+            if text.contains(&image.to_ascii_lowercase()) {
+                return Err(format!(
+                    "VHOLUME appears to be running ({image}). Close the game before modifying mods."
+                ));
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(rd) = fs::read_dir("/proc") {
+            for entry in rd.flatten() {
+                let comm = entry.path().join("comm");
+                if let Ok(name) = fs::read_to_string(comm) {
+                    let low = name.trim().to_ascii_lowercase();
+                    if low.contains("vholume") {
+                        return Err(
+                            "VHOLUME appears to be running. Close the game before modifying mods."
+                                .into(),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 

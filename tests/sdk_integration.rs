@@ -2,7 +2,7 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 use vholume_mod_sdk::{
-    apply_sites_in_memory, diff_caches, parse_steam_library_vdf, resolve_cache_path,
+    apply_sites_in_memory, diff_caches, parse_steam_library_vdf, port_catalog, resolve_cache_path,
     resolve_pak_path, revert_sites_in_memory, Cache, ConstPatchRecipe, HookRecipe, KeySpec,
     ModBuilder, ModManager, ModRecipe, MovementMode, PakArchive, PakAssetPatch, PakBuilder,
     PakBytePatch, PakPatchRecipe, SiteSpec, VmodPackage,
@@ -169,7 +169,8 @@ fn test_declarative_json_recipe_and_vmod_manager_lifecycle() {
     let state_dir = root.join("state");
     fs::write(&fake_live, &clean_bytes).expect("seed fake live cache");
 
-    let mgr = ModManager::new(fake_live.clone(), fake_backup.clone(), state_dir);
+    let mgr = ModManager::new(fake_live.clone(), fake_backup.clone(), state_dir.clone())
+        .with_game_running_check(false);
 
     let pkg1 = VmodPackage {
         schema: None,
@@ -233,6 +234,10 @@ fn test_declarative_json_recipe_and_vmod_manager_lifecycle() {
     let r1 = mgr.install(&pkg1).expect("install pkg1");
     assert!(r1.backup_created);
     assert!(r1.verification.verified);
+    assert!(
+        state_dir.join("last_backup.cache").exists(),
+        "pre-write snapshot last_backup.cache must be created before live cache mutation"
+    );
 
     let r2 = mgr.install(&pkg2).expect("install pkg2 alongside pkg1");
     assert!(!r2.backup_created);
@@ -274,7 +279,8 @@ fn test_unlock_all_levels_example_vmod_full_lifecycle() {
     let state_dir = root.join("state");
     fs::write(&fake_live, &clean_bytes).expect("seed fake live cache");
 
-    let mgr = ModManager::new(fake_live.clone(), fake_backup, state_dir);
+    let mgr = ModManager::new(fake_live.clone(), fake_backup, state_dir)
+        .with_game_running_check(false);
     let inst = mgr.install(&pkg).expect("install UnlockAllLevels example");
     assert!(inst.backup_created);
     assert!(inst.uploads_off);
@@ -349,7 +355,8 @@ fn test_ci_pak_patch_vmod_install_and_uninstall() {
         root.join("unused.bak"),
         state_dir,
     )
-    .with_paks(paks_dir.clone(), Some(base_pak_path));
+    .with_paks(paks_dir.clone(), Some(base_pak_path))
+    .with_game_running_check(false);
 
     let rep = mgr.install(&pkg).expect("install pak-only vmod");
     assert_eq!(rep.paks_installed.len(), 1);
@@ -393,6 +400,211 @@ fn test_live_vholume_windows_pak_oodle_extract() {
         .expect("Oodle-decompress entry from VHOLUME-Windows.pak");
     let text = std::str::from_utf8(&bytes).expect("uplugin must be valid UTF-8 JSON");
     assert!(text.contains("FileVersion") || text.contains("FriendlyName"));
+}
+
+#[test]
+fn test_ci_write_lock_prevents_concurrent_install() {
+    let root = env::temp_dir().join("vholume_sdk_ci_write_lock_test");
+    let _ = fs::remove_dir_all(&root);
+    let paks_dir = root.join("Paks");
+    let state_dir = root.join("state");
+    fs::create_dir_all(&paks_dir).expect("mkdir paks");
+    fs::create_dir_all(&state_dir).expect("mkdir state");
+
+    // Hold an exclusive lock on state/write.lock from another handle
+    let lock_path = state_dir.join("write.lock");
+    let held_lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .expect("open write.lock");
+    held_lock.try_lock().expect("acquire test write.lock");
+
+    let pkg = VmodPackage {
+        schema: None,
+        schema_version: 1,
+        id: "lock-test".into(),
+        name: "LockTest".into(),
+        version: "1.0.0".into(),
+        author: "ci".into(),
+        description: "Lock contention test".into(),
+        game_version_hint: None,
+        uploads_off: false,
+        recipe: None,
+        compiled: None,
+        pak_patches: vec![PakPatchRecipe {
+            pak_name: "LockSample".into(),
+            mount_point: "../../../".into(),
+            assets: vec![PakAssetPatch {
+                source_path: None,
+                target_path: Some("VHOLUME/Config/Lock.ini".into()),
+                replacements: vec![],
+                text_data: Some("[Test]\nOk=1\n".into()),
+                base64_data: None,
+            }],
+        }],
+    };
+
+    let mgr = ModManager::new(root.join("unused.Cache"), root.join("unused.bak"), state_dir)
+        .with_paks(paks_dir, None)
+        .with_game_running_check(false);
+
+    let err = mgr
+        .install(&pkg)
+        .expect_err("install must fail while write.lock is held");
+    assert!(
+        err.contains("write.lock"),
+        "expected write.lock error, got: {err}"
+    );
+
+    drop(held_lock);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_ci_transactional_rollback_cleans_up_partial_paks() {
+    let root = env::temp_dir().join("vholume_sdk_ci_rollback_test");
+    let _ = fs::remove_dir_all(&root);
+    let paks_dir = root.join("Paks");
+    let state_dir = root.join("state");
+    fs::create_dir_all(&paks_dir).expect("mkdir paks");
+
+    // Place a directory at the second pak's destination so its atomic rename fails mid-transaction!
+    let blocker_dir = paks_dir.join("VHOLUME_RollbackSecond_P.pak");
+    fs::create_dir_all(&blocker_dir).expect("create blocker dir");
+
+    let pkg = VmodPackage {
+        schema: None,
+        schema_version: 1,
+        id: "rollback-test".into(),
+        name: "RollbackTest".into(),
+        version: "1.0.0".into(),
+        author: "ci".into(),
+        description: "Verifies multi-file rollback deletes partial _P.pak".into(),
+        game_version_hint: None,
+        uploads_off: false,
+        recipe: None,
+        compiled: None,
+        pak_patches: vec![
+            PakPatchRecipe {
+                pak_name: "RollbackFirst".into(),
+                mount_point: "../../../".into(),
+                assets: vec![PakAssetPatch {
+                    source_path: None,
+                    target_path: Some("VHOLUME/Config/First.ini".into()),
+                    replacements: vec![],
+                    text_data: Some("First=1\n".into()),
+                    base64_data: None,
+                }],
+            },
+            PakPatchRecipe {
+                pak_name: "RollbackSecond".into(),
+                mount_point: "../../../".into(),
+                assets: vec![PakAssetPatch {
+                    source_path: None,
+                    target_path: Some("VHOLUME/Config/Second.ini".into()),
+                    replacements: vec![],
+                    text_data: Some("Second=2\n".into()),
+                    base64_data: None,
+                }],
+            },
+        ],
+    };
+
+    let mgr = ModManager::new(root.join("unused.Cache"), root.join("unused.bak"), state_dir)
+        .with_paks(paks_dir.clone(), None)
+        .with_game_running_check(false);
+
+    let err = mgr
+        .install(&pkg)
+        .expect_err("mid-transaction failure must error and roll back");
+    assert!(
+        err.contains("rolled back"),
+        "expected rollback message, got: {err}"
+    );
+    assert!(
+        !paks_dir.join("VHOLUME_RollbackFirst_P.pak").exists(),
+        "first _P.pak must be rolled back and deleted on mid-install failure"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_port_catalog_offset_pinned_v2_schema() {
+    let Some(cache_path) = find_local_clean_cache() else {
+        return;
+    };
+    let cache = Cache::open(&cache_path).expect("open clean cache");
+
+    // Build a real verified mod so we have genuine bytecode sites & offsets
+    let built = ModBuilder::new("CoyoteV2Test")
+        .patch_const_f64(
+            "ANewParkourCharacter::ComputeCanJumpWithCoyote",
+            "CoyoteWindow",
+            0.33,
+            0.65,
+            0,
+        )
+        .build(&cache)
+        .expect("build CoyoteV2Test");
+
+    let mut sites_json = Vec::new();
+    for s in &built.spec.sites {
+        let orig_bytes = vholume_mod_sdk::cache::decode_hex(&s.original).unwrap();
+        let hits = vholume_mod_sdk::cache::find_all(&cache.bytes, &orig_bytes);
+        assert!(!hits.is_empty());
+        sites_json.push(serde_json::json!({
+            "owner": if s.shared { "guards" } else { "CoyoteV2Test" },
+            "key": s.name,
+            "start": hits[0],
+            "original": s.original,
+            "patched": s.patched,
+        }));
+    }
+    // Deliberately reverse order to verify port_catalog sorts ascending by `start`
+    sites_json.reverse();
+
+    let v2_doc = serde_json::json!({
+        "mods": [{
+            "id": 1,
+            "name": "CoyoteV2Test",
+            "group": "Test",
+            "desc": "Synthetic offset-pinned catalog test",
+            "guard": true
+        }],
+        "sites": sites_json,
+        "presets": { "default": ["CoyoteV2Test"] }
+    });
+
+    let root = env::temp_dir().join("vholume_sdk_port_v2_test");
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).expect("mkdir");
+    let in_cat = root.join("catalog_in.json");
+    let out_cat = root.join("catalog_out.json");
+    fs::write(&in_cat, serde_json::to_string_pretty(&v2_doc).unwrap()).expect("write in_cat");
+
+    let rep = port_catalog(&cache, &cache, &in_cat, Some(&out_cat)).expect("port v2 catalog");
+    assert_eq!(rep["schema"], "offset_pinned_v2");
+    assert_eq!(rep["sites_failed"], 0);
+    assert_eq!(rep["wrote_output"], true);
+
+    let ported: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&out_cat).unwrap()).unwrap();
+    let starts: Vec<u64> = ported["sites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["start"].as_u64().unwrap())
+        .collect();
+    assert!(
+        starts.windows(2).all(|w| w[0] < w[1]),
+        "ported v2 sites must be strictly sorted by ascending start offset"
+    );
+    assert_eq!(ported["presets"]["default"][0], "CoyoteV2Test");
+
+    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]

@@ -85,13 +85,27 @@ enum Cmd {
     /// Verify a portable .vmod.json package (bytecode and/or pak_patches) without modifying game files
     VerifyVmod { vmod: PathBuf },
     /// Safely install a portable .vmod.json package (bytecode and/or _P.pak) onto VHOLUME
-    Install { vmod: PathBuf },
+    Install {
+        vmod: PathBuf,
+        /// Skip the running-game safety check (not recommended while VHOLUME is open)
+        #[arg(long)]
+        force: bool,
+    },
     /// Uninstall a previously installed .vmod.json mod by id or name (reverts cache & deletes owned _P.pak)
-    Uninstall { id_or_name: String },
+    Uninstall {
+        id_or_name: String,
+        /// Skip the running-game safety check (not recommended while VHOLUME is open)
+        #[arg(long)]
+        force: bool,
+    },
     /// List installed .vmod.json mods (cache + _P.pak) and verify live cache integrity
     List,
     /// Restore VHOLUME PrecompiledScript.Cache from vanilla backup and remove managed _P.pak files
-    RestoreVanilla,
+    RestoreVanilla {
+        /// Skip the running-game safety check (not recommended while VHOLUME is open)
+        #[arg(long)]
+        force: bool,
+    },
     /// Diff two PrecompiledScript.Cache builds (changed functions & shifted class property offsets)
     Diff { old_cache: PathBuf, new_cache: PathBuf },
     /// Automatically port a JSON mod catalog from an old cache build to a new cache build
@@ -413,15 +427,15 @@ fn run(cli: Cli) -> Result<(), String> {
             );
             Ok(())
         }
-        Cmd::Install { vmod } => {
-            let mgr = build_manager(cli.cache.as_ref())?;
+        Cmd::Install { vmod, force } => {
+            let mgr = build_manager(cli.cache.as_ref())?.with_game_running_check(!force);
             let pkg = VmodPackage::load(&vmod)?;
             let report = mgr.install(&pkg)?;
             println!("{}", serde_json::to_string_pretty(&report).unwrap());
             Ok(())
         }
-        Cmd::Uninstall { id_or_name } => {
-            let mgr = build_manager(cli.cache.as_ref())?;
+        Cmd::Uninstall { id_or_name, force } => {
+            let mgr = build_manager(cli.cache.as_ref())?.with_game_running_check(!force);
             let report = mgr.uninstall(&id_or_name)?;
             println!("{}", serde_json::to_string_pretty(&report).unwrap());
             Ok(())
@@ -452,8 +466,8 @@ fn run(cli: Cli) -> Result<(), String> {
             );
             Ok(())
         }
-        Cmd::RestoreVanilla => {
-            let mgr = build_manager(cli.cache.as_ref())?;
+        Cmd::RestoreVanilla { force } => {
+            let mgr = build_manager(cli.cache.as_ref())?.with_game_running_check(!force);
             let vr = mgr.restore_vanilla()?;
             println!("{}", serde_json::to_string_pretty(&vr).unwrap());
             Ok(())

@@ -1,0 +1,481 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>VHOLUME Mod Manager &amp; SDK Dashboard</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --card: #131a26;
+      --border: #243044;
+      --text: #e6edf7;
+      --muted: #8fa3bf;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    header {
+      padding: 16px 24px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      background: #0f1520;
+    }
+    header h1 { margin: 0; font-size: 18px; letter-spacing: 0.3px; }
+    .pill {
+      display: inline-block;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: #172133;
+      color: var(--muted);
+    }
+    .pill.ok { color: var(--ok); border-color: rgba(34,197,94,0.4); }
+    .pill.warn { color: var(--warn); border-color: rgba(245,158,11,0.4); }
+    .pill.err { color: var(--err); border-color: rgba(239,68,68,0.4); }
+    main {
+      max-width: 1220px;
+      margin: 20px auto;
+      padding: 0 20px 40px;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+      gap: 16px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+    }
+    .card.wide { grid-column: 1 / -1; }
+    h2 { margin: 0 0 12px; font-size: 15px; color: var(--accent); }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
+    input, textarea, select {
+      background: #0b111b;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      font-family: inherit;
+      font-size: 13px;
+    }
+    textarea {
+      width: 100%;
+      min-height: 150px;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 12px;
+    }
+    button {
+      background: #1d4ed8;
+      color: #fff;
+      border: none;
+      border-radius: 6px;
+      padding: 8px 12px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.sec { background: #1e293b; border: 1px solid var(--border); color: var(--text); }
+    button.danger { background: #b91c1c; }
+    button.ok { background: #15803d; }
+    button:hover { filter: brightness(1.1); }
+    pre {
+      background: #080c13;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px;
+      font-size: 12px;
+      overflow: auto;
+      max-height: 300px;
+      margin: 8px 0 0;
+    }
+    .mod-item {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      margin-bottom: 8px;
+      background: #0e1420;
+    }
+    .mod-item.disabled { opacity: 0.7; border-style: dashed; }
+    .mod-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .cfg-row { display: flex; gap: 8px; align-items: center; margin-top: 6px; flex-wrap: wrap; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>VHOLUME Mod Manager &amp; SDK</h1>
+      <span class="muted">Zero-Unsafe Rust &middot; AngelScript Verifier &amp; XRefs &middot; UE 5.4 _P.pak Merger &amp; GVAS Inspector &middot; CSRF-Protected API</span>
+    </div>
+    <div id="health-pills" class="row" style="margin:0;">
+      <span class="pill">Loading...</span>
+    </div>
+  </header>
+
+  <main>
+    <section class="card">
+      <h2>Installed Mods</h2>
+      <div class="row">
+        <button class="sec" onclick="refreshAll()">Refresh</button>
+        <button class="sec" onclick="reapplyAll()">Reapply / Auto-Port</button>
+        <button class="sec" onclick="backupSaves()">Backup Saves</button>
+        <select id="locale-select" title="Active i18n locale" onchange="setLocale()">
+          <option value="en">Locale: en</option>
+          <option value="es">Locale: es</option>
+          <option value="fr">Locale: fr</option>
+          <option value="de">Locale: de</option>
+          <option value="ja">Locale: ja</option>
+          <option value="pt-BR">Locale: pt-BR</option>
+          <option value="zh-CN">Locale: zh-CN</option>
+        </select>
+      </div>
+      <div id="mods-list" class="muted">Loading installed mods...</div>
+    </section>
+
+    <section class="card">
+      <h2>Profiles &amp; Diagnostics</h2>
+      <div class="row">
+        <input id="profile-name" placeholder="Profile name (e.g. practice)" style="flex:1;" />
+        <button onclick="saveProfile()">Save Current</button>
+      </div>
+      <div id="profiles-list" class="muted" style="margin-bottom:12px;">Loading profiles...</div>
+      <div class="row">
+        <button class="sec" onclick="switchProfile('vanilla')">Switch to Clean Vanilla</button>
+        <button class="sec" onclick="runDoctor()">Run Doctor Report</button>
+      </div>
+      <pre id="doctor-out" style="display:none;"></pre>
+    </section>
+
+    <section class="card wide">
+      <h2>Plan, Verify or Install Portable <code>.vmod.json</code></h2>
+      <div class="row">
+        <input type="file" id="vmod-file" accept=".json,.vmod.json" onchange="loadFile(event)" />
+        <button class="sec" onclick="planVmod()">Plan Install (Conflict Sim)</button>
+        <button class="sec" onclick="verifyVmod()">Verify Only</button>
+        <button onclick="installVmod()">Install Mod</button>
+      </div>
+      <textarea id="vmod-json" placeholder="Paste or load a .vmod.json package here..."></textarea>
+      <pre id="vmod-out" style="display:none;"></pre>
+    </section>
+
+    <section class="card wide">
+      <h2>Symbol, XRef, Constant &amp; Asset Explorer</h2>
+      <div class="row">
+        <select id="sym-kind">
+          <option value="funcs">AngelScript Functions</option>
+          <option value="xrefs">Cross-References (XRefs)</option>
+          <option value="const_f64">Find f64 Constant</option>
+          <option value="const_i32">Find i32 Constant</option>
+          <option value="disasm">Disassemble Function</option>
+          <option value="funcrefs">Function Refs</option>
+          <option value="globals">Globals</option>
+          <option value="props">Properties</option>
+          <option value="types">Types</option>
+          <option value="pak">Base .pak Assets</option>
+        </select>
+        <input id="sym-filter" placeholder="Query (e.g. CrouchTick, PlayJumpSound, 0.65, ANewParkourCharacter+0x0528)" style="flex:1;" />
+        <button class="sec" onclick="searchSymbols()">Search / Run</button>
+      </div>
+      <pre id="sym-out" style="display:none;"></pre>
+    </section>
+
+    <section class="card wide">
+      <h2>UE 5.4 GVAS Save-Game Inspector</h2>
+      <div class="row">
+        <button class="sec" onclick="refreshSaves()">Scan SaveGames</button>
+      </div>
+      <div id="saves-list" class="muted">Click "Scan SaveGames" to inspect VHOLUME .sav files...</div>
+      <pre id="save-out" style="display:none;"></pre>
+    </section>
+  </main>
+
+  <script>
+    async function api(path, opts) {
+      const res = await fetch(path, opts);
+      const data = await res.json();
+      if (!data.ok) throw new Error(data.error || ('HTTP ' + res.status));
+      return data.data;
+    }
+    function showPre(id, obj) {
+      const el = document.getElementById(id);
+      el.style.display = 'block';
+      el.textContent = typeof obj === 'string' ? obj : JSON.stringify(obj, null, 2);
+    }
+    async function refreshHealth() {
+      try {
+        const h = await api('/api/health');
+        const el = document.getElementById('health-pills');
+        el.innerHTML =
+          `<span class="pill ok">v${h.version}</span>` +
+          `<span class="pill ${h.verified ? 'ok' : 'err'}">${h.functions} VM funcs ${h.verified ? 'verified' : 'FAILED'}</span>`;
+      } catch (e) {
+        document.getElementById('health-pills').innerHTML = `<span class="pill err">${e.message}</span>`;
+      }
+    }
+    async function refreshMods() {
+      const box = document.getElementById('mods-list');
+      try {
+        const d = await api('/api/mods');
+        if (d.locale) {
+          const sel = document.getElementById('locale-select');
+          if ([...sel.options].some(o => o.value === d.locale)) sel.value = d.locale;
+        }
+        if (!d.installed || d.installed.length === 0) {
+          box.innerHTML = `<div class="muted">No mods installed${d.active_profile ? ' (profile: ' + d.active_profile + ')' : ''}.</div>`;
+          return;
+        }
+        box.innerHTML = d.installed.map(m => {
+          const isOn = m.enabled !== false;
+          const cfgs = (m.config || []).map(c => {
+            const cur = m.effective_config && m.effective_config.values ? m.effective_config.values[c.key] : c.default;
+            return `<div class="cfg-row"><span class="muted">${c.label} (${c.key}):</span>` +
+              `<input id="cfg_${m.id}_${c.key}" value="${String(cur).replace(/"/g, '&quot;')}" style="width:110px;" />` +
+              `<button class="sec" onclick="saveCfg('${m.id}','${c.key}','${c.kind}')">Apply</button></div>`;
+          }).join('');
+          const kbs = (m.keybinds || []).map(k => {
+            const cur = m.effective_config && m.effective_config.keybinds ? m.effective_config.keybinds[k.id] : k.default;
+            return `<div class="cfg-row"><span class="muted">Keybind ${k.label}:</span>` +
+              `<input id="kb_${m.id}_${k.id}" value="${String(cur).replace(/"/g, '&quot;')}" style="width:90px;" />` +
+              `<button class="sec" onclick="saveKb('${m.id}','${k.id}')">Rebind</button></div>`;
+          }).join('');
+          return `<div class="mod-item ${isOn ? '' : 'disabled'}">
+            <div class="mod-head">
+              <div>
+                <strong>${m.name}</strong>
+                <span class="pill ${isOn ? 'ok' : 'warn'}">${isOn ? 'Enabled' : 'Disabled'}</span>
+                <span class="muted">v${m.version} by ${m.author} (${m.id})</span>
+              </div>
+              <div class="row" style="margin:0;">
+                <button class="${isOn ? 'sec' : 'ok'}" onclick="toggleMod('${m.id}', ${!isOn})">${isOn ? 'Disable' : 'Enable'}</button>
+                <button class="danger" onclick="uninstallMod('${m.id}')">Uninstall</button>
+              </div>
+            </div>
+            <div class="muted">${m.description || ''} &middot; ${m.sites} site(s) &middot; ${m.installed_paks.length} pak(s) &middot; uploads_off=${m.uploads_off}</div>
+            ${cfgs}${kbs}
+          </div>`;
+        }).join('');
+        if (d.merged_pak) {
+          box.innerHTML += `<div class="pill ok">Merged Pak Active: ${d.merged_pak} (${(d.merged_assets || []).length} shared asset(s))</div>`;
+        }
+      } catch (e) {
+        box.innerHTML = `<div class="pill warn">${e.message}</div>`;
+      }
+    }
+    async function toggleMod(id, enabled) {
+      try {
+        const res = await api('/api/mods/toggle', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ id_or_name: id, enabled })
+        });
+        showPre('doctor-out', res);
+        await refreshAll();
+      } catch (e) { showPre('doctor-out', 'ERROR: ' + e.message); }
+    }
+    async function setLocale() {
+      const locale = document.getElementById('locale-select').value;
+      try {
+        const res = await api('/api/locale', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ locale })
+        });
+        showPre('doctor-out', res);
+        await refreshAll();
+      } catch (e) { showPre('doctor-out', 'ERROR: ' + e.message); }
+    }
+    async function refreshProfiles() {
+      const box = document.getElementById('profiles-list');
+      try {
+        const d = await api('/api/profiles');
+        if (!d.profiles || d.profiles.length === 0) {
+          box.innerHTML = '<span class="muted">No saved custom profiles yet.</span>';
+          return;
+        }
+        box.innerHTML = d.profiles.map(p =>
+          `<div class="row" style="margin-bottom:6px;">
+            <span class="pill ${d.active_profile === p.name ? 'ok' : ''}">${p.name} (${p.mod_count} mods)</span>
+            <button class="sec" onclick="switchProfile('${p.name}')">Switch</button>
+            <button class="danger" onclick="deleteProfile('${p.name}')">Delete</button>
+          </div>`
+        ).join('');
+      } catch (e) {
+        box.innerHTML = `<span class="muted">${e.message}</span>`;
+      }
+    }
+    async function saveCfg(modId, key, kind) {
+      const raw = document.getElementById(`cfg_${modId}_${key}`).value;
+      let val = raw;
+      if (kind === 'f64') val = parseFloat(raw);
+      else if (kind === 'i32') val = parseInt(raw, 10);
+      else if (kind === 'bool') val = raw.toLowerCase() === 'true';
+      try {
+        const res = await api('/api/mods/config', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ id: modId, key, value: val })
+        });
+        showPre('doctor-out', res);
+        await refreshMods();
+      } catch (e) { showPre('doctor-out', 'ERROR: ' + e.message); }
+    }
+    async function saveKb(modId, kbId) {
+      const key_name = document.getElementById(`kb_${modId}_${kbId}`).value;
+      try {
+        const res = await api('/api/mods/config', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ id: modId, keybind_id: kbId, key_name })
+        });
+        showPre('doctor-out', res);
+        await refreshMods();
+      } catch (e) { showPre('doctor-out', 'ERROR: ' + e.message); }
+    }
+    async function uninstallMod(id) {
+      try {
+        const res = await api('/api/mods/uninstall', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ id_or_name: id })
+        });
+        showPre('doctor-out', res);
+        await refreshAll();
+      } catch (e) { showPre('doctor-out', 'ERROR: ' + e.message); }
+    }
+    async function saveProfile() {
+      const name = document.getElementById('profile-name').value.trim();
+      if (!name) return;
+      try {
+        const res = await api('/api/profiles/save', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ name })
+        });
+        showPre('doctor-out', res);
+        await refreshProfiles();
+      } catch (e) { showPre('doctor-out', 'ERROR: ' + e.message); }
+    }
+    async function switchProfile(name) {
+      try {
+        const res = await api('/api/profiles/switch', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ name })
+        });
+        showPre('doctor-out', res);
+        await refreshAll();
+      } catch (e) { showPre('doctor-out', 'ERROR: ' + e.message); }
+    }
+    async function deleteProfile(name) {
+      try {
+        const res = await api('/api/profiles/delete', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ name })
+        });
+        showPre('doctor-out', res);
+        await refreshProfiles();
+      } catch (e) { showPre('doctor-out', 'ERROR: ' + e.message); }
+    }
+    async function reapplyAll() {
+      try {
+        showPre('doctor-out', await api('/api/reapply', { method: 'POST', body: '{}' }));
+        await refreshAll();
+      } catch (e) { showPre('doctor-out', 'ERROR: ' + e.message); }
+    }
+    async function backupSaves() {
+      try {
+        showPre('doctor-out', await api('/api/backup-saves', { method: 'POST', body: '{}' }));
+      } catch (e) { showPre('doctor-out', 'ERROR: ' + e.message); }
+    }
+    async function runDoctor() {
+      try { showPre('doctor-out', await api('/api/doctor')); }
+      catch (e) { showPre('doctor-out', 'ERROR: ' + e.message); }
+    }
+    function loadFile(ev) {
+      const f = ev.target.files[0];
+      if (!f) return;
+      f.text().then(t => { document.getElementById('vmod-json').value = t; });
+    }
+    async function planVmod() {
+      try {
+        const res = await api('/api/mods/plan', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: document.getElementById('vmod-json').value
+        });
+        showPre('vmod-out', res);
+      } catch (e) { showPre('vmod-out', 'ERROR: ' + e.message); }
+    }
+    async function verifyVmod() {
+      try {
+        const res = await api('/api/verify-vmod', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: document.getElementById('vmod-json').value
+        });
+        showPre('vmod-out', res);
+      } catch (e) { showPre('vmod-out', 'ERROR: ' + e.message); }
+    }
+    async function installVmod() {
+      try {
+        const res = await api('/api/mods/install', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: document.getElementById('vmod-json').value
+        });
+        showPre('vmod-out', res);
+        await refreshAll();
+      } catch (e) { showPre('vmod-out', 'ERROR: ' + e.message); }
+    }
+    async function searchSymbols() {
+      const kind = document.getElementById('sym-kind').value;
+      const raw = document.getElementById('sym-filter').value.trim();
+      const filter = encodeURIComponent(raw);
+      try {
+        let url;
+        if (kind === 'pak') url = `/api/pak/list?filter=${filter}&limit=50`;
+        else if (kind === 'xrefs') url = `/api/xrefs?q=${filter}&limit=50`;
+        else if (kind === 'const_f64') url = `/api/find-const?value=${filter}&kind=f64&limit=50`;
+        else if (kind === 'const_i32') url = `/api/find-const?value=${filter}&kind=i32&limit=50`;
+        else if (kind === 'disasm') url = `/api/disasm?func=${filter}&start=0&end=120`;
+        else url = `/api/symbols?kind=${kind}&filter=${filter}&limit=50`;
+        showPre('sym-out', await api(url));
+      } catch (e) { showPre('sym-out', 'ERROR: ' + e.message); }
+    }
+    async function refreshSaves() {
+      const box = document.getElementById('saves-list');
+      try {
+        const d = await api('/api/saves');
+        if (!d.saves || d.saves.length === 0) {
+          box.innerHTML = '<span class="muted">No .sav files found in SaveGames directory.</span>';
+          return;
+        }
+        box.innerHTML = d.saves.map(s =>
+          `<div class="row" style="margin-bottom:6px;">
+            <span class="pill ${s.is_gvas ? 'ok' : 'warn'}">${s.filename} (${s.size_bytes} B)</span>
+            <span class="muted">${s.engine_version ? 'UE ' + s.engine_version : ''} &middot; ${s.property_count} props${s.best_times_count != null ? ' &middot; ' + s.best_times_count + ' BestTimes' : ''}</span>
+            <button class="sec" onclick="inspectSave('${s.filename}')">Inspect</button>
+          </div>`
+        ).join('');
+      } catch (e) {
+        box.innerHTML = `<span class="pill warn">${e.message}</span>`;
+      }
+    }
+    async function inspectSave(file) {
+      try {
+        showPre('save-out', await api('/api/saves/inspect?file=' + encodeURIComponent(file)));
+      } catch (e) { showPre('save-out', 'ERROR: ' + e.message); }
+    }
+    async function refreshAll() {
+      await Promise.all([refreshHealth(), refreshMods(), refreshProfiles(), refreshSaves()]);
+    }
+    refreshAll();
+  </script>
+</body>
+</html>

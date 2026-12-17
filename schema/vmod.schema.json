@@ -12,7 +12,7 @@
   ],
   "properties": {
     "$schema": { "type": "string" },
-    "schema_version": { "type": "integer", "const": 1, "default": 1 },
+    "schema_version": { "type": "integer", "enum": [1, 2, 3], "default": 1 },
     "id": {
       "type": "string",
       "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$",
@@ -27,6 +27,77 @@
       "type": "boolean",
       "default": true,
       "description": "Disables official leaderboard & speedrun submissions (keep true for any gameplay mod)."
+    },
+    "load_order": {
+      "type": "integer",
+      "default": 0,
+      "description": "Deterministic ordering for multi-mod _P.pak layering and reapply (lower loads first)."
+    },
+    "dependencies": {
+      "type": "array",
+      "description": "Other .vmod.json mod IDs required (or optionally integrated) by this mod.",
+      "items": {
+        "type": "object",
+        "required": ["id"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$" },
+          "min_version": { "type": "string", "examples": ["1.0.0"] },
+          "optional": { "type": "boolean", "default": false }
+        }
+      }
+    },
+    "incompatibilities": {
+      "type": "array",
+      "description": "Mod IDs that cannot be installed alongside this mod.",
+      "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$" }
+    },
+    "update_keys": {
+      "type": "array",
+      "description": "Upstream update identifiers (e.g. 'GitHub:owner/repo', 'Nexus:123', 'Thunderstore:ns/pkg').",
+      "items": { "type": "string", "minLength": 3 }
+    },
+    "config": {
+      "type": "array",
+      "description": "User-configurable options persisted across mod updates and interpolated via {{config.<key>}} or bind_const_site.",
+      "items": {
+        "type": "object",
+        "required": ["key", "label", "kind", "default"],
+        "properties": {
+          "key": { "type": "string", "pattern": "^[a-zA-Z0-9_.-]{1,64}$" },
+          "label": { "type": "string", "minLength": 1 },
+          "description": { "type": "string" },
+          "kind": { "type": "string", "enum": ["f64", "i32", "bool", "string"] },
+          "default": {},
+          "min": { "type": "number" },
+          "max": { "type": "number" },
+          "bind_const_site": {
+            "type": "string",
+            "description": "Optional recipe.const_patches[].site_name whose new_value is overridden by this option."
+          }
+        }
+      }
+    },
+    "keybinds": {
+      "type": "array",
+      "description": "Rebindable Unreal FKey bindings interpolated into VM scripts via {{keybind.<id>}}.",
+      "items": {
+        "type": "object",
+        "required": ["id", "label", "default"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-zA-Z0-9_.-]{1,64}$" },
+          "label": { "type": "string", "minLength": 1 },
+          "description": { "type": "string" },
+          "default": { "type": "string", "minLength": 1, "examples": ["F1", "F6", "LeftShift"] }
+        }
+      }
+    },
+    "i18n": {
+      "type": "object",
+      "description": "Multi-locale translation maps (locale -> { key -> string }) interpolated via {{i18n.<key>}}.",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": { "type": "string" }
+      }
     },
     "recipe": {
       "type": "object",
@@ -57,7 +128,7 @@
             "properties": {
               "func": { "type": "string" },
               "site_name": { "type": "string" },
-              "script": { "type": "string", "description": "Symbolic AngelScript VM assembly text." },
+              "script": { "type": "string", "description": "Symbolic AngelScript VM assembly text (supports {{config.<key>}} and {{keybind.<id>}})." },
               "patch_at": { "type": ["integer", "null"], "minimum": 0 },
               "var_space": { "type": ["integer", "null"] },
               "stack_needed": { "type": ["integer", "null"] }

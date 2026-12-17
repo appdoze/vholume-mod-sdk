@@ -3,8 +3,10 @@
 //! # `vholume-mod-sdk`
 //!
 //! Zero-unsafe Rust SDK, crash-safe downward-stack AngelScript VM assembler,
-//! Unreal Engine 5.4 `.pak` reader/extractor/`_P.pak` builder, full bytecode verifier,
-//! portable `.vmod.json` mod manager, and local HTTP JSON REST API for VHOLUME modding.
+//! Unreal Engine 5.4 `.pak` reader/extractor/`_P.pak` builder with multi-mod asset merging,
+//! full bytecode verifier, portable `.vmod.json` mod manager (dependencies, configs, keybinds,
+//! profiles, save backups, auto-porting & diagnostics), and CSRF-protected local HTTP JSON REST API
+//! + embedded web dashboard for VHOLUME modding.
 //!
 //! ## Quick Example (Rust API)
 //! ```no_run
@@ -34,6 +36,8 @@ pub mod asm;
 pub mod builder;
 pub mod cache;
 pub mod pak;
+pub mod sav;
+mod edits;
 pub mod server;
 pub mod steam;
 pub mod vmod;
@@ -47,18 +51,29 @@ pub use builder::{
     port_catalog, revert_sites_in_memory, splice_with_text, BuiltMod, ConstPatchRecipe, HookRecipe,
     ModBuilder, ModRecipe, ModSpec, SiteSpec,
 };
-pub use cache::{verify_bytes, Cache, DisasmInsn, ScriptFunc, SymTable, UnusedField, VerifyReport};
+pub use cache::{
+    verify_bytes, Cache, ConstHit, DisasmInsn, ScriptFunc, SymTable, UnusedField, VerifyReport,
+    XrefHit,
+};
 pub use pak::{
     decode_base64, encode_base64, fnv1a_ue5, normalize_pak_path, sha1, PakArchive, PakBlock,
     PakBuilder, PakEntryMeta, PakInfo, PakWriteReport, DEFAULT_MOUNT_POINT, PAK_MAGIC,
     PAK_VERSION_11,
 };
-pub use server::serve_http;
+pub use sav::{
+    inspect_save_file, list_saves, parse_gvas_bytes, GvasHeader, GvasProperty, GvasSaveReport,
+    SaveFileSummary, GVAS_MAGIC,
+};
+pub use server::{handle_single_connection, is_allowed_origin, serve_http, ApiState};
 pub use steam::{
-    discover_install, parse_steam_library_vdf, resolve_cache_path, resolve_live_cache_path,
-    resolve_pak_path, VholumeInstall, VHOLUME_APP_ID,
+    discover_install, discover_save_dir, parse_steam_library_vdf, redact_path_for_diagnostics,
+    resolve_cache_path, resolve_live_cache_path, resolve_pak_path, VholumeInstall, VHOLUME_APP_ID,
 };
 pub use vmod::{
-    ensure_game_closed, BuiltPakSummary, InstallReport, InstalledRecord, ManagerState, ModManager,
-    PakAssetPatch, PakBytePatch, PakPatchRecipe, ResolvedVmod, UninstallReport, VmodPackage,
+    backup_saves, compare_semver, ensure_game_closed, BuiltPakSummary, ConfigOption,
+    ConfigValueKind, DoctorModEntry, DoctorReport, GameUpdateStatus, InstallPlan, InstallReport,
+    InstalledRecord, KeybindDef, ManagerState, ModDependency, ModManager, ModProfile,
+    ModUserConfig, PakAssetPatch, PakBytePatch, PakPatchRecipe, ProfileSummary,
+    ProfileSwitchReport, QuarantinedMod, ReapplyReport, ResolvedVmod, SaveBackupReport,
+    ToggleReport, UninstallReport, VmodPackage, MERGED_PAK_FILENAME, VMOD_SCHEMA_VERSION,
 };

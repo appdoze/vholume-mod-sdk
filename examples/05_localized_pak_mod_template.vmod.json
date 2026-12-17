@@ -1,0 +1,42 @@
+{
+  "$schema": "../schema/vmod.schema.json",
+  "schema_version": 3,
+  "id": "localized-hud-config-example",
+  "name": "LocalizedHudConfigExample",
+  "version": "1.0.0",
+  "author": "vholume-community",
+  "description": "Demonstrates v0.4.0 multi-locale i18n ({{i18n.*}}) + typed config ({{config.*}}) + _P.pak layering.",
+  "uploads_off": false,
+  "load_order": 10,
+  "config": [
+    {
+      "key": "banner_prefix",
+      "label": "Banner Prefix",
+      "description": "Custom prefix written into the generated _P.pak config asset.",
+      "kind": "string",
+      "default": "VHOLUME"
+    }
+  ],
+  "i18n": {
+    "en": {
+      "welcome": "Modded Practice Ready"
+    },
+    "es": {
+      "welcome": "Practica con Mods Lista"
+    },
+    "ja": {
+      "welcome": "MOD Renshuu Junbi Kanryou"
+    }
+  },
+  "pak_patches": [
+    {
+      "pak_name": "LocalizedHudConfig",
+      "assets": [
+        {
+          "target_path": "VHOLUME/Config/VholumeModBanner.ini",
+          "text_data": "[VholumeMod]\nPrefix={{config.banner_prefix}}\nMessage={{i18n.welcome}}\n"
+        }
+      ]
+    }
+  ]
+}

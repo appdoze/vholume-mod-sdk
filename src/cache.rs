@@ -240,6 +240,29 @@ pub struct UnusedField {
     pub ctor_init_value: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct XrefHit {
+    pub func: String,
+    pub module: String,
+    pub pc: usize,
+    pub op: String,
+    pub kind: String,
+    pub target: String,
+    pub hex: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ConstHit {
+    pub func: String,
+    pub module: String,
+    pub pc: usize,
+    pub op: String,
+    pub s16: i16,
+    pub value: String,
+    pub occurrence_in_func: usize,
+    pub hex: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct SymTable {
     pub tname_by_ptr: HashMap<u64, String>,
@@ -568,6 +591,185 @@ impl Cache {
             }
         }
         ptr_map
+    }
+
+    /// Find cross-references (calls, globals/strings, `@StaticName`s, and `ADDsi`/`LoadObj`
+    /// class property accesses) across all AngelScript functions matching `query` (case-insensitive).
+    pub fn find_xrefs(&self, query: &str, limit: usize) -> Vec<XrefHit> {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for f in &self.funcs {
+            let code = self.func_code(f);
+            let words = code.len() / 4;
+            let mut pc = 0usize;
+            while pc < words {
+                let op = code[pc * 4];
+                let w = OPCODE_WORDS[op as usize] as usize;
+                if w == 0 || pc + w > words {
+                    break;
+                }
+                let raw = &code[pc * 4..(pc + w) * 4];
+                let mut hit: Option<(&'static str, String)> = None;
+                if w == 2 {
+                    let arg = i32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+                    if op == 0x09 || op == 0x8B {
+                        if let Some(name) = self.syms.fname_by_id.get(&arg) {
+                            if name.to_ascii_lowercase().contains(&q) {
+                                hit = Some(("call", name.clone()));
+                            }
+                        }
+                    } else if op == 0x4F || op == 0xB2 {
+                        let off = u16::from_le_bytes([raw[2], raw[3]]);
+                        let tn = self
+                            .syms
+                            .tname_by_tid
+                            .get(&arg)
+                            .map(String::as_str)
+                            .unwrap_or("?");
+                        let desc = format!("{tn}+0x{off:04X}");
+                        if desc.to_ascii_lowercase().contains(&q) {
+                            hit = Some(("field", desc));
+                        }
+                    } else if op == 0x02 && q.starts_with('@') && arg >= 0 {
+                        if let Some(sn) = self.static_names.get(arg as usize) {
+                            let tagged = format!("@{sn}");
+                            if tagged.to_ascii_lowercase().contains(&q) {
+                                hit = Some(("static_name", tagged));
+                            }
+                        }
+                    }
+                } else if w == 3 {
+                    let u64v = u64::from_le_bytes(raw[4..12].try_into().unwrap());
+                    if op == 0x3D {
+                        if let Some(name) = self.syms.fname_by_ptr.get(&u64v) {
+                            if name.to_ascii_lowercase().contains(&q) {
+                                hit = Some(("callsys", name.clone()));
+                            }
+                        }
+                    } else if op == 0x01 || op == 0x62 {
+                        if let Some(g) = self
+                            .syms
+                            .gname_by_ptr
+                            .get(&u64v)
+                            .or_else(|| self.syms.tname_by_ptr.get(&u64v))
+                        {
+                            if g.to_ascii_lowercase().contains(&q) {
+                                hit = Some(("global", g.clone()));
+                            }
+                        }
+                    }
+                }
+
+                if let Some((kind, target)) = hit {
+                    let op_name = opcode_name(op);
+                    out.push(XrefHit {
+                        func: f.full_name(),
+                        module: f.module.clone(),
+                        pc,
+                        op: if op_name.is_empty() {
+                            format!("OP_{op:02X}")
+                        } else {
+                            op_name.to_string()
+                        },
+                        kind: kind.to_string(),
+                        target,
+                        hex: encode_hex(raw),
+                    });
+                    if limit > 0 && out.len() >= limit {
+                        return out;
+                    }
+                }
+                pc += w;
+            }
+        }
+        out
+    }
+
+    /// Search all `SetV8`/`PshC8` `f64` constants across all AngelScript functions within `tolerance`.
+    /// Returns the exact `occurrence_in_func` index ready to plug into `ConstPatchRecipe::F64`.
+    pub fn find_const_f64(&self, target: f64, tolerance: f64, limit: usize) -> Vec<ConstHit> {
+        let mut out = Vec::new();
+        for f in &self.funcs {
+            let code = self.func_code(f);
+            let words = code.len() / 4;
+            let mut pc = 0usize;
+            let mut occ = 0usize;
+            while pc < words {
+                let op = code[pc * 4];
+                let w = OPCODE_WORDS[op as usize] as usize;
+                if w == 0 || pc + w > words {
+                    break;
+                }
+                if (op == 0x2F || op == 0x4E) && w == 3 {
+                    let raw = &code[pc * 4..(pc + w) * 4];
+                    let v = f64::from_bits(u64::from_le_bytes(raw[4..12].try_into().unwrap()));
+                    if v.is_finite() && (v - target).abs() <= tolerance {
+                        let s16 = i16::from_le_bytes([raw[2], raw[3]]);
+                        out.push(ConstHit {
+                            func: f.full_name(),
+                            module: f.module.clone(),
+                            pc,
+                            op: opcode_name(op).to_string(),
+                            s16,
+                            value: format!("{v}"),
+                            occurrence_in_func: occ,
+                            hex: encode_hex(raw),
+                        });
+                        occ += 1;
+                        if limit > 0 && out.len() >= limit {
+                            return out;
+                        }
+                    }
+                }
+                pc += w;
+            }
+        }
+        out
+    }
+
+    /// Search all `SetV4`/`PshC4` `i32` constants across all AngelScript functions matching `target`.
+    /// Returns the exact `occurrence_in_func` index ready to plug into `ConstPatchRecipe::I32`.
+    pub fn find_const_i32(&self, target: i32, limit: usize) -> Vec<ConstHit> {
+        let mut out = Vec::new();
+        for f in &self.funcs {
+            let code = self.func_code(f);
+            let words = code.len() / 4;
+            let mut pc = 0usize;
+            let mut occ = 0usize;
+            while pc < words {
+                let op = code[pc * 4];
+                let w = OPCODE_WORDS[op as usize] as usize;
+                if w == 0 || pc + w > words {
+                    break;
+                }
+                if (op == 0x02 || op == 0x4D) && w == 2 {
+                    let raw = &code[pc * 4..(pc + w) * 4];
+                    let v = i32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+                    if v == target {
+                        let s16 = i16::from_le_bytes([raw[2], raw[3]]);
+                        out.push(ConstHit {
+                            func: f.full_name(),
+                            module: f.module.clone(),
+                            pc,
+                            op: opcode_name(op).to_string(),
+                            s16,
+                            value: v.to_string(),
+                            occurrence_in_func: occ,
+                            hex: encode_hex(raw),
+                        });
+                        occ += 1;
+                        if limit > 0 && out.len() >= limit {
+                            return out;
+                        }
+                    }
+                }
+                pc += w;
+            }
+        }
+        out
     }
 }
 

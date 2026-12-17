@@ -29,6 +29,8 @@ pub struct VholumeInstall {
     pub base_pak: PathBuf,
     /// Directory used by `vholume-mod-api` for installed `.vmod.json` state.
     pub state_dir: PathBuf,
+    /// Directory used by `vholume-mod-api` for rotating save-game backups.
+    pub save_backups_dir: PathBuf,
 }
 
 impl VholumeInstall {
@@ -37,6 +39,7 @@ impl VholumeInstall {
         let paks_dir = root.join("VHOLUME").join("Content").join("Paks");
         let base_pak = paks_dir.join("VHOLUME-Windows.pak");
         let state_dir = root.join("Mods").join("vholume-mod-api");
+        let save_backups_dir = root.join("Mods").join("Backups").join("Saves");
         let vanilla_backup = root
             .join("Mods")
             .join("Backups")
@@ -48,6 +51,7 @@ impl VholumeInstall {
             paks_dir,
             base_pak,
             state_dir,
+            save_backups_dir,
         }
     }
 
@@ -158,6 +162,75 @@ pub fn resolve_pak_path(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
         }
     }
     Err("Could not auto-detect VHOLUME-Windows.pak. Pass --pak <PATH> or set VHOLUME_PAK.".into())
+}
+
+/// Auto-detect VHOLUME's local save-game directory (`%LOCALAPPDATA%\VHOLUME\Saved\SaveGames` on Windows,
+/// or Proton `compatdata/4131730` on Linux/Steam Deck). Overridable via `VHOLUME_SAVE_DIR`.
+pub fn discover_save_dir() -> Option<PathBuf> {
+    if let Ok(explicit) = env::var("VHOLUME_SAVE_DIR") {
+        let p = PathBuf::from(explicit);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if let Ok(local) = env::var("LOCALAPPDATA") {
+            let p = PathBuf::from(local)
+                .join("VHOLUME")
+                .join("Saved")
+                .join("SaveGames");
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        for lib in discover_steam_libraries() {
+            let p = lib
+                .join("steamapps")
+                .join("compatdata")
+                .join(VHOLUME_APP_ID)
+                .join("pfx")
+                .join("drive_c")
+                .join("users")
+                .join("steamuser")
+                .join("AppData")
+                .join("Local")
+                .join("VHOLUME")
+                .join("Saved")
+                .join("SaveGames");
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+
+    None
+}
+
+/// Redact local OS username segments in paths before sharing diagnostic bundles publicly.
+pub fn redact_path_for_diagnostics(path: &Path) -> String {
+    let mut s = path.display().to_string();
+    for var in ["USERPROFILE", "HOME"] {
+        if let Ok(home) = env::var(var) {
+            if !home.is_empty() && s.starts_with(&home) {
+                s = format!("~{}", &s[home.len()..]);
+            }
+        }
+    }
+    for var in ["USERNAME", "USER"] {
+        if let Ok(user) = env::var(var) {
+            if !user.is_empty() {
+                s = s.replace(&format!("\\{user}\\"), "\\<USER>\\");
+                s = s.replace(&format!("/{user}/"), "/<USER>/");
+            }
+        }
+    }
+    s
 }
 
 /// Parse Valve's `libraryfolders.vdf` text and extract all library root paths.

@@ -1,0 +1,51 @@
+{
+  "$schema": "../schema/vmod.schema.json",
+  "schema_version": 2,
+  "id": "configurable-coyote-example",
+  "name": "ConfigurableCoyoteExample",
+  "version": "1.0.0",
+  "author": "community",
+  "description": "Demonstrates v0.3.0 schema v2 features: user-configurable constant slider, rebindable keybind metadata, load_order, and update_keys.",
+  "uploads_off": true,
+  "load_order": 10,
+  "update_keys": [
+    "GitHub:appdoze/vholume-mod-sdk"
+  ],
+  "config": [
+    {
+      "key": "coyote_seconds",
+      "label": "Coyote Jump Window (seconds)",
+      "description": "Vanilla is 0.33s. Adjust via `vholume-mod-api config set configurable-coyote-example coyote_seconds 0.65` or the Web UI.",
+      "kind": "f64",
+      "default": 0.55,
+      "min": 0.1,
+      "max": 2.0,
+      "bind_const_site": "CoyoteWindow"
+    }
+  ],
+  "keybinds": [
+    {
+      "id": "toggle_feature",
+      "label": "Example Keybind",
+      "description": "Interpolated wherever {{keybind.toggle_feature}} appears in VM scripts or text pak patches.",
+      "default": "F6"
+    }
+  ],
+  "recipe": {
+    "name": "ConfigurableCoyoteExample",
+    "uploads_off": true,
+    "const_patches": [
+      {
+        "kind": "f64",
+        "func": "ANewParkourCharacter::ComputeCanJumpWithCoyote",
+        "site_name": "CoyoteWindow",
+        "old_value": 0.33,
+        "new_value": 0.55,
+        "occurrence": 0
+      }
+    ],
+    "after_install": [
+      "ConfigurableCoyoteExample active (coyote_seconds={{config.coyote_seconds}}, key={{keybind.toggle_feature}})."
+    ]
+  }
+}

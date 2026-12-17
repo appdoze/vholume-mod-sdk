@@ -581,6 +581,42 @@ impl<'a> VmAsm<'a> {
                 self.push_raw(b);
                 continue;
             }
+            if mn.eq_ignore_ascii_case("GUARD_LOCAL_PLAYER") {
+                let lbl = toks
+                    .get(1)
+                    .ok_or_else(|| format!("line {line_no}: GUARD_LOCAL_PLAYER needs <label>"))?;
+                self.guard_local_player(lbl);
+                continue;
+            }
+            if mn.eq_ignore_ascii_case("SET_MOVEMENT_MODE") {
+                let mode_str = toks
+                    .get(1)
+                    .ok_or_else(|| format!("line {line_no}: SET_MOVEMENT_MODE needs <mode>"))?;
+                let mode = match mode_str.to_ascii_lowercase().as_str() {
+                    "none" | "0" => MovementMode::None,
+                    "walking" | "1" => MovementMode::Walking,
+                    "navwalking" | "2" => MovementMode::NavWalking,
+                    "falling" | "3" => MovementMode::Falling,
+                    "swimming" | "4" => MovementMode::Swimming,
+                    "flying" | "5" => MovementMode::Flying,
+                    "custom" | "6" => MovementMode::Custom,
+                    _ => {
+                        return Err(format!(
+                            "line {line_no}: unknown MovementMode '{mode_str}' (use None|Walking|NavWalking|Falling|Swimming|Flying|Custom)"
+                        ))
+                    }
+                };
+                self.set_movement_mode(mode);
+                continue;
+            }
+            if mn.eq_ignore_ascii_case("PLAY_JUMP_SOUND") {
+                let mode_v = parse_u16(
+                    toks.get(1)
+                        .ok_or_else(|| format!("line {line_no}: PLAY_JUMP_SOUND needs <u8>"))?,
+                )?;
+                self.play_jump_sound(mode_v as u8);
+                continue;
+            }
             let op = mnemonic_to_opcode(mn)
                 .ok_or_else(|| format!("line {line_no}: unknown mnemonic '{mn}'"))?;
             let w = OPCODE_WORDS[op as usize] as usize;

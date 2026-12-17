@@ -1,11 +1,18 @@
+use std::cmp::Ordering;
 use std::env;
 use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::thread;
 use vholume_mod_sdk::{
-    apply_sites_in_memory, diff_caches, parse_steam_library_vdf, port_catalog, resolve_cache_path,
-    resolve_pak_path, revert_sites_in_memory, Cache, ConstPatchRecipe, HookRecipe, KeySpec,
-    ModBuilder, ModManager, ModRecipe, MovementMode, PakArchive, PakAssetPatch, PakBuilder,
-    PakBytePatch, PakPatchRecipe, SiteSpec, VmodPackage,
+    apply_sites_in_memory, backup_saves, compare_semver, diff_caches, discover_save_dir,
+    handle_single_connection, inspect_save_file, is_allowed_origin, list_saves,
+    parse_steam_library_vdf, port_catalog, resolve_cache_path, resolve_pak_path,
+    revert_sites_in_memory, ApiState, Cache, ConfigOption, ConfigValueKind, ConstPatchRecipe,
+    HookRecipe, KeySpec, KeybindDef, ModBuilder, ModDependency, ModManager, ModRecipe,
+    MovementMode, PakArchive, PakAssetPatch, PakBuilder, PakBytePatch, PakPatchRecipe, SiteSpec,
+    VmAsm, VmodPackage, DEFAULT_MOUNT_POINT, MERGED_PAK_FILENAME,
 };
 
 // ---------------------------------------------------------------------------
@@ -199,6 +206,7 @@ fn test_declarative_json_recipe_and_vmod_manager_lifecycle() {
         }),
         compiled: None,
         pak_patches: vec![],
+        ..VmodPackage::default()
     };
 
     let pkg2 = VmodPackage {
@@ -229,6 +237,7 @@ fn test_declarative_json_recipe_and_vmod_manager_lifecycle() {
         }),
         compiled: None,
         pak_patches: vec![],
+        ..VmodPackage::default()
     };
 
     let r1 = mgr.install(&pkg1).expect("install pkg1");
@@ -348,6 +357,7 @@ fn test_ci_pak_patch_vmod_install_and_uninstall() {
                 base64_data: None,
             }],
         }],
+        ..VmodPackage::default()
     };
 
     let mgr = ModManager::new(
@@ -444,6 +454,7 @@ fn test_ci_write_lock_prevents_concurrent_install() {
                 base64_data: None,
             }],
         }],
+        ..VmodPackage::default()
     };
 
     let mgr = ModManager::new(root.join("unused.Cache"), root.join("unused.bak"), state_dir)
@@ -463,14 +474,14 @@ fn test_ci_write_lock_prevents_concurrent_install() {
 }
 
 #[test]
-fn test_ci_transactional_rollback_cleans_up_partial_paks() {
+fn test_ci_preflight_blocks_unmanaged_paks_and_duplicate_outputs() {
     let root = env::temp_dir().join("vholume_sdk_ci_rollback_test");
     let _ = fs::remove_dir_all(&root);
     let paks_dir = root.join("Paks");
     let state_dir = root.join("state");
     fs::create_dir_all(&paks_dir).expect("mkdir paks");
 
-    // Place a directory at the second pak's destination so its atomic rename fails mid-transaction!
+    // A directory blocking the second output must be detected before any writes.
     let blocker_dir = paks_dir.join("VHOLUME_RollbackSecond_P.pak");
     fs::create_dir_all(&blocker_dir).expect("create blocker dir");
 
@@ -510,23 +521,33 @@ fn test_ci_transactional_rollback_cleans_up_partial_paks() {
                 }],
             },
         ],
+        ..VmodPackage::default()
     };
 
     let mgr = ModManager::new(root.join("unused.Cache"), root.join("unused.bak"), state_dir)
         .with_paks(paks_dir.clone(), None)
         .with_game_running_check(false);
 
-    let err = mgr
-        .install(&pkg)
-        .expect_err("mid-transaction failure must error and roll back");
-    assert!(
-        err.contains("rolled back"),
-        "expected rollback message, got: {err}"
-    );
-    assert!(
-        !paks_dir.join("VHOLUME_RollbackFirst_P.pak").exists(),
-        "first _P.pak must be rolled back and deleted on mid-install failure"
-    );
+    let plan = mgr.plan_install(&pkg).unwrap();
+    assert!(!plan.can_install);
+    assert!(plan.pak_conflicts[0].contains("RollbackSecond"));
+    assert!(!root.join("state").exists());
+    assert!(mgr.install(&pkg).unwrap_err().contains("RollbackSecond"));
+    assert!(!paks_dir.join("VHOLUME_RollbackFirst_P.pak").exists());
+
+    fs::remove_dir(&blocker_dir).unwrap();
+    fs::write(&blocker_dir, b"external mod").unwrap();
+    assert!(!mgr.plan_install(&pkg).unwrap().can_install);
+    assert!(mgr.install(&pkg).is_err());
+    assert_eq!(fs::read(&blocker_dir).unwrap(), b"external mod");
+    assert!(mgr.load_state().unwrap().installed.is_empty());
+
+    let mut dup = pkg.clone();
+    dup.pak_patches[1].pak_name = "rollbackfirst".into();
+    assert!(!mgr.plan_install(&dup).unwrap().can_install);
+    assert!(mgr.install(&dup).is_err());
+    let no_paks = ModManager::new(root.join("a"), root.join("b"), root.join("c"));
+    assert!(!no_paks.plan_install(&pkg).unwrap().can_install);
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -619,4 +640,869 @@ fn test_diff_builds_when_old_cache_env_set() {
     let new = Cache::open(new_path).expect("new");
     let d = diff_caches(&old, &new);
     assert!(d["mapped_pointers"].as_u64().unwrap() > 10_000);
+}
+
+// ---------------------------------------------------------------------------
+// v0.3.0 Upgrade Tests (Dependencies, Multi-Mod Pak Merging, Configs/Keybinds,
+// Profiles, Rotating Save Backups, Game-Update Reapply, Doctor, CSRF Guard)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_ci_semver_and_dependency_incompatibility_graph() {
+    assert_eq!(compare_semver("1.10.0", "1.2.0"), Ordering::Greater);
+    assert_eq!(compare_semver("v1.0.0", "1.0.0"), Ordering::Equal);
+    assert_eq!(compare_semver("1.0.0-beta.1", "1.0.0"), Ordering::Less);
+
+    let root = env::temp_dir().join("vholume_sdk_ci_deps_test");
+    let _ = fs::remove_dir_all(&root);
+    let paks_dir = root.join("Paks");
+    let state_dir = root.join("state");
+    fs::create_dir_all(&paks_dir).unwrap();
+
+    let mgr = ModManager::new(root.join("unused.Cache"), root.join("unused.bak"), state_dir)
+        .with_paks(paks_dir, None)
+        .with_game_running_check(false);
+
+    let core_pkg = VmodPackage {
+        schema_version: 2,
+        id: "core-lib".into(),
+        name: "CoreLib".into(),
+        version: "1.2.0".into(),
+        author: "ci".into(),
+        uploads_off: false,
+        pak_patches: vec![PakPatchRecipe {
+            pak_name: "CoreLib".into(),
+            mount_point: "../../../".into(),
+            assets: vec![PakAssetPatch {
+                source_path: None,
+                target_path: Some("VHOLUME/Config/Core.ini".into()),
+                replacements: vec![],
+                text_data: Some("Core=1\n".into()),
+                base64_data: None,
+            }],
+        }],
+        ..VmodPackage::default()
+    };
+
+    let addon_pkg = VmodPackage {
+        schema_version: 2,
+        id: "core-addon".into(),
+        name: "CoreAddon".into(),
+        version: "1.0.0".into(),
+        author: "ci".into(),
+        uploads_off: false,
+        dependencies: vec![ModDependency {
+            id: "core-lib".into(),
+            min_version: Some("1.1.0".into()),
+            optional: false,
+        }],
+        incompatibilities: vec!["rival-mod".into()],
+        pak_patches: vec![PakPatchRecipe {
+            pak_name: "CoreAddon".into(),
+            mount_point: "../../../".into(),
+            assets: vec![PakAssetPatch {
+                source_path: None,
+                target_path: Some("VHOLUME/Config/Addon.ini".into()),
+                replacements: vec![],
+                text_data: Some("Addon=1\n".into()),
+                base64_data: None,
+            }],
+        }],
+        ..VmodPackage::default()
+    };
+
+    let rival_pkg = VmodPackage {
+        schema_version: 2,
+        id: "rival-mod".into(),
+        name: "RivalMod".into(),
+        version: "1.0.0".into(),
+        author: "ci".into(),
+        uploads_off: false,
+        pak_patches: vec![PakPatchRecipe {
+            pak_name: "RivalMod".into(),
+            mount_point: "../../../".into(),
+            assets: vec![PakAssetPatch {
+                source_path: None,
+                target_path: Some("VHOLUME/Config/Rival.ini".into()),
+                replacements: vec![],
+                text_data: Some("Rival=1\n".into()),
+                base64_data: None,
+            }],
+        }],
+        ..VmodPackage::default()
+    };
+
+    // Installing addon before core-lib must fail
+    let err = mgr.install(&addon_pkg).expect_err("missing dep must fail");
+    assert!(
+        err.contains("missing required dependency 'core-lib'"),
+        "got: {err}"
+    );
+
+    // Install core-lib then addon succeeds
+    mgr.install(&core_pkg).expect("install core-lib");
+    mgr.install(&addon_pkg).expect("install core-addon");
+
+    // Installing rival-mod declared incompatible by core-addon must fail
+    let err = mgr
+        .install(&rival_pkg)
+        .expect_err("incompatible mod must fail");
+    assert!(err.contains("incompatible"), "got: {err}");
+
+    // Uninstalling core-lib while core-addon depends on it must fail
+    let err = mgr
+        .uninstall("core-lib")
+        .expect_err("dependent guard must block uninstall");
+    assert!(
+        err.contains("required by installed mod(s): core-addon"),
+        "got: {err}"
+    );
+
+    // Uninstalling addon then core succeeds cleanly
+    mgr.uninstall("core-addon").expect("uninstall addon");
+    mgr.uninstall("core-lib").expect("uninstall core");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_ci_multi_mod_pak_asset_merging_and_unmerge() {
+    let root = env::temp_dir().join("vholume_sdk_ci_pak_merge_test");
+    let _ = fs::remove_dir_all(&root);
+    let paks_dir = root.join("Paks");
+    let state_dir = root.join("state");
+    fs::create_dir_all(&paks_dir).unwrap();
+
+    let base_pak_path = paks_dir.join("SyntheticBase.pak");
+    let mut base_builder = PakBuilder::new();
+    base_builder.add_file(
+        "VHOLUME/Config/Shared.ini",
+        b"[Shared]\nAlpha=0\nBeta=0\n".to_vec(),
+    );
+    base_builder.write_to(&base_pak_path).unwrap();
+
+    let mod_a = VmodPackage {
+        schema_version: 2,
+        id: "mod-alpha".into(),
+        name: "ModAlpha".into(),
+        version: "1.0.0".into(),
+        author: "ci".into(),
+        uploads_off: false,
+        load_order: 10,
+        pak_patches: vec![PakPatchRecipe {
+            pak_name: "AlphaOnly".into(),
+            mount_point: "../../../".into(),
+            assets: vec![PakAssetPatch {
+                source_path: Some("VHOLUME/Config/Shared.ini".into()),
+                target_path: None,
+                replacements: vec![PakBytePatch::Utf8 {
+                    find_utf8: "Alpha=0".into(),
+                    replace_utf8: "Alpha=42".into(),
+                    expected_count: 1,
+                }],
+                text_data: None,
+                base64_data: None,
+            }],
+        }],
+        ..VmodPackage::default()
+    };
+
+    let mod_b = VmodPackage {
+        schema_version: 2,
+        id: "mod-beta".into(),
+        name: "ModBeta".into(),
+        version: "1.0.0".into(),
+        author: "ci".into(),
+        uploads_off: false,
+        load_order: 20,
+        pak_patches: vec![PakPatchRecipe {
+            pak_name: "BetaOnly".into(),
+            mount_point: "../../../".into(),
+            assets: vec![PakAssetPatch {
+                source_path: Some("VHOLUME/Config/Shared.ini".into()),
+                target_path: None,
+                replacements: vec![PakBytePatch::Utf8 {
+                    find_utf8: "Beta=0".into(),
+                    replace_utf8: "Beta=99".into(),
+                    expected_count: 1,
+                }],
+                text_data: None,
+                base64_data: None,
+            }],
+        }],
+        ..VmodPackage::default()
+    };
+
+    let mgr = ModManager::new(root.join("unused.Cache"), root.join("unused.bak"), state_dir)
+        .with_paks(paks_dir.clone(), Some(base_pak_path))
+        .with_game_running_check(false);
+
+    // First mod installs standalone pak
+    mgr.install(&mod_a).expect("install mod_a");
+    assert!(paks_dir.join("VHOLUME_AlphaOnly_P.pak").exists());
+    assert!(!paks_dir.join(MERGED_PAK_FILENAME).exists());
+
+    // Second mod patches the SAME asset -> automatically merges into VHOLUME_zzz_Merged_P.pak!
+    let rep_b = mgr.install(&mod_b).expect("install mod_b with pak merge");
+    assert_eq!(rep_b.merged_assets, vec!["VHOLUME/Config/Shared.ini"]);
+    assert!(paks_dir.join(MERGED_PAK_FILENAME).exists());
+    assert!(!paks_dir.join("VHOLUME_AlphaOnly_P.pak").exists());
+
+    let merged = PakArchive::open(paks_dir.join(MERGED_PAK_FILENAME)).expect("open merged pak");
+    assert!(merged.info().index_hash_valid);
+    assert_eq!(
+        merged.read_entry("VHOLUME/Config/Shared.ini").unwrap(),
+        b"[Shared]\nAlpha=42\nBeta=99\n"
+    );
+
+    // Uninstalling mod_b cleanly un-merges back to standalone mod_a pak and deletes merged pak!
+    mgr.uninstall("mod-beta").expect("uninstall mod_b");
+    assert!(!paks_dir.join(MERGED_PAK_FILENAME).exists());
+    assert!(paks_dir.join("VHOLUME_AlphaOnly_P.pak").exists());
+    let restored_a = PakArchive::open(paks_dir.join("VHOLUME_AlphaOnly_P.pak")).unwrap();
+    assert_eq!(
+        restored_a.read_entry("VHOLUME/Config/Shared.ini").unwrap(),
+        b"[Shared]\nAlpha=42\nBeta=0\n"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_ci_config_and_keybind_materialization_and_hot_reapply() {
+    let root = env::temp_dir().join("vholume_sdk_ci_config_test");
+    let _ = fs::remove_dir_all(&root);
+    let paks_dir = root.join("Paks");
+    let state_dir = root.join("state");
+    fs::create_dir_all(&paks_dir).unwrap();
+
+    let pkg = VmodPackage {
+        schema_version: 2,
+        id: "cfg-hud".into(),
+        name: "CfgHud".into(),
+        version: "1.0.0".into(),
+        author: "ci".into(),
+        uploads_off: false,
+        config: vec![ConfigOption {
+            key: "scale".into(),
+            label: "HUD Scale".into(),
+            description: "Multiplier".into(),
+            kind: ConfigValueKind::F64,
+            default: serde_json::json!(1.0),
+            min: Some(0.5),
+            max: Some(3.0),
+            bind_const_site: None,
+        }],
+        keybinds: vec![KeybindDef {
+            id: "toggle".into(),
+            label: "Toggle HUD".into(),
+            description: "".into(),
+            default: "F6".into(),
+        }],
+        pak_patches: vec![PakPatchRecipe {
+            pak_name: "CfgHud".into(),
+            mount_point: "../../../".into(),
+            assets: vec![PakAssetPatch {
+                source_path: None,
+                target_path: Some("VHOLUME/Config/Hud.ini".into()),
+                replacements: vec![],
+                text_data: Some("Scale={{config.scale}}\nKey={{keybind.toggle}}\n".into()),
+                base64_data: None,
+            }],
+        }],
+        ..VmodPackage::default()
+    };
+
+    let mgr = ModManager::new(root.join("unused.Cache"), root.join("unused.bak"), state_dir)
+        .with_paks(paks_dir.clone(), None)
+        .with_game_running_check(false);
+
+    mgr.install(&pkg).expect("install configurable pak mod");
+    let p1 = PakArchive::open(paks_dir.join("VHOLUME_CfgHud_P.pak")).unwrap();
+    assert_eq!(
+        p1.read_entry("VHOLUME/Config/Hud.ini").unwrap(),
+        b"Scale=1.0\nKey=F6\n"
+    );
+
+    // Out-of-bounds value must be rejected
+    let err = mgr
+        .set_mod_config_value("cfg-hud", "scale", serde_json::json!(9.5))
+        .expect_err("value above max must fail");
+    assert!(err.contains("exceeds max"), "got: {err}");
+
+    // Valid config update hot-recompiles the _P.pak immediately
+    let rep = mgr
+        .set_mod_config_value("cfg-hud", "scale", serde_json::json!(2.25))
+        .expect("update scale");
+    assert_eq!(rep.reapplied, vec!["cfg-hud"]);
+    assert!(rep.quarantined.is_empty());
+
+    // Valid keybind rebind hot-recompiles immediately
+    mgr.set_mod_keybind("cfg-hud", "toggle", "F9")
+        .expect("rebind key");
+    let p2 = PakArchive::open(paks_dir.join("VHOLUME_CfgHud_P.pak")).unwrap();
+    assert_eq!(
+        p2.read_entry("VHOLUME/Config/Hud.ini").unwrap(),
+        b"Scale=2.25\nKey=F9\n"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_ci_profiles_rotating_save_backups_and_doctor() {
+    let root = env::temp_dir().join("vholume_sdk_ci_profiles_saves_test");
+    let _ = fs::remove_dir_all(&root);
+    let paks_dir = root.join("Paks");
+    let state_dir = root.join("state");
+    let save_dir = root.join("SaveGames");
+    let save_backups = root.join("SaveBackups");
+    fs::create_dir_all(&paks_dir).unwrap();
+    fs::create_dir_all(&save_dir).unwrap();
+    fs::write(save_dir.join("Slot0.sav"), b"FAKE_SAVE_DATA_12345").unwrap();
+
+    // Test rotating save backups (create 5 backups with max_keep=2 -> keeps 2)
+    for _ in 0..4 {
+        backup_saves(&save_dir, &save_backups, 2).expect("backup saves");
+    }
+    let last_bak = backup_saves(&save_dir, &save_backups, 2).expect("final backup");
+    assert_eq!(last_bak.files_copied, 1);
+    assert_eq!(last_bak.total_backups_kept, 2);
+
+    // Test profiles save / switch vanilla / switch back / delete
+    let mgr = ModManager::new(root.join("unused.Cache"), root.join("unused.bak"), state_dir)
+        .with_paks(paks_dir.clone(), None)
+        .with_game_running_check(false);
+
+    let pkg = VmodPackage {
+        schema_version: 2,
+        id: "prof-mod".into(),
+        name: "ProfMod".into(),
+        version: "1.0.0".into(),
+        author: "ci".into(),
+        uploads_off: false,
+        pak_patches: vec![PakPatchRecipe {
+            pak_name: "ProfMod".into(),
+            mount_point: "../../../".into(),
+            assets: vec![PakAssetPatch {
+                source_path: None,
+                target_path: Some("VHOLUME/Config/Prof.ini".into()),
+                replacements: vec![],
+                text_data: Some("Prof=1\n".into()),
+                base64_data: None,
+            }],
+        }],
+        ..VmodPackage::default()
+    };
+
+    mgr.install(&pkg).unwrap();
+    let saved = mgr.save_profile("practice").expect("save profile");
+    assert_eq!(saved.mod_count, 1);
+    assert_eq!(mgr.list_profiles().unwrap().len(), 1);
+
+    // Switch to clean vanilla removes managed pak
+    let sw_v = mgr.switch_profile("vanilla").expect("switch vanilla");
+    assert!(sw_v.installed.is_empty());
+    assert!(!paks_dir.join("VHOLUME_ProfMod_P.pak").exists());
+
+    // Old profiles omitted the locale and disabled list.
+    let path = mgr.state_dir().join("profiles/practice.json");
+    let mut legacy: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    legacy.as_object_mut().unwrap().remove("disabled_ids");
+    legacy.as_object_mut().unwrap().remove("locale");
+    fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+    // Switch back to 'practice' restores mod
+    let sw_p = mgr.switch_profile("practice").expect("switch practice");
+    assert_eq!(sw_p.installed, vec!["prof-mod"]);
+    assert!(paks_dir.join("VHOLUME_ProfMod_P.pak").exists());
+
+    // Doctor report includes save_backups_count and installed mod metadata
+    let doc = mgr
+        .doctor(Some(&save_dir), Some(&save_backups))
+        .expect("doctor report");
+    assert_eq!(doc.installed_count, 1);
+    assert_eq!(doc.save_backups_count, 2);
+    assert!(doc.save_dir_detected);
+    assert_eq!(doc.active_profile.as_deref(), Some("practice"));
+
+    mgr.delete_profile("practice").expect("delete profile");
+    assert!(mgr.list_profiles().unwrap().is_empty());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_ci_csrf_origin_guard_unit_and_http_roundtrip() {
+    assert!(is_allowed_origin("http://127.0.0.1:7780"));
+    assert!(is_allowed_origin("http://localhost:7780"));
+    assert!(is_allowed_origin("http://[::1]:7780"));
+    assert!(is_allowed_origin("http://localhost"));
+    assert!(!is_allowed_origin("https://evil.example"));
+    assert!(!is_allowed_origin("http://localhost.evil.example"));
+    assert!(!is_allowed_origin("http://127.0.0.1.attacker.test:7780"));
+    assert!(!is_allowed_origin("null"));
+
+    let Some(cache_path) = find_local_clean_cache() else {
+        return;
+    };
+    let cache = Cache::open(&cache_path).expect("open clean cache");
+    let state = ApiState {
+        cache,
+        cache_path,
+        catalog_path: None,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let addr = listener.local_addr().unwrap();
+
+    let send_req = |raw_req: &str| -> String {
+        let req_bytes = raw_req.as_bytes().to_vec();
+        let client = thread::spawn(move || {
+            let mut sock = TcpStream::connect(addr).expect("connect");
+            sock.write_all(&req_bytes).unwrap();
+            let mut resp = String::new();
+            sock.read_to_string(&mut resp).unwrap();
+            resp
+        });
+        let (server_sock, _) = listener.accept().expect("accept");
+        handle_single_connection(server_sock, &state).expect("handle conn");
+        client.join().unwrap()
+    };
+
+    // 1. Cross-origin browser request must be blocked with 403 Forbidden!
+    let evil_resp = send_req(
+        "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\n\r\n",
+    );
+    assert!(
+        evil_resp.starts_with("HTTP/1.1 403 Forbidden"),
+        "got: {evil_resp}"
+    );
+
+    // 2. Localhost origin succeeds with echoed ACAO header
+    let ok_resp = send_req(
+        "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1:7780\r\n\r\n",
+    );
+    assert!(ok_resp.starts_with("HTTP/1.1 200 OK"), "got: {ok_resp}");
+    assert!(ok_resp.contains("Access-Control-Allow-Origin: http://127.0.0.1:7780"));
+    assert!(ok_resp.contains("\"csrf_guard\": true"));
+
+    // 3. Embedded Web UI dashboard served at GET /
+    let ui_resp = send_req("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert!(ui_resp.starts_with("HTTP/1.1 200 OK"), "got: {ui_resp}");
+    assert!(ui_resp.contains("text/html"));
+    assert!(ui_resp.contains("VHOLUME Mod Manager"));
+}
+
+#[test]
+fn test_live_configurable_mod_template_and_hot_reapply() {
+    let Some(cache_path) = find_local_clean_cache() else {
+        return;
+    };
+    let clean_bytes = fs::read(&cache_path).expect("read clean cache");
+    let pkg = VmodPackage::load("examples/04_configurable_mod_template.vmod.json")
+        .expect("load 04_configurable_mod_template.vmod.json");
+
+    let root = env::temp_dir().join("vholume_sdk_live_cfg_reapply_test");
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+
+    let fake_live = root.join("PrecompiledScript.Cache");
+    let fake_backup = root.join("PrecompiledScript.Cache.vanilla.bak");
+    let state_dir = root.join("state");
+    fs::write(&fake_live, &clean_bytes).unwrap();
+
+    let mgr = ModManager::new(fake_live.clone(), fake_backup, state_dir)
+        .with_game_running_check(false);
+
+    // Install with default coyote_seconds=0.55
+    let inst = mgr.install(&pkg).expect("install configurable coyote mod");
+    assert!(inst.verification.verified);
+    let bytes_default = fs::read(&fake_live).unwrap();
+
+    // Update coyote_seconds -> 0.85 via hot-recompile
+    let rep = mgr
+        .set_mod_config_value(
+            "configurable-coyote-example",
+            "coyote_seconds",
+            serde_json::json!(0.85),
+        )
+        .expect("hot-recompile coyote_seconds=0.85");
+    assert_eq!(rep.reapplied, vec!["configurable-coyote-example"]);
+    assert!(rep.quarantined.is_empty());
+    assert!(rep.verification.verified);
+
+    let bytes_updated = fs::read(&fake_live).unwrap();
+    assert_ne!(
+        bytes_default, bytes_updated,
+        "updated config value must produce different verified bytecode"
+    );
+
+    // Disabling the only bytecode mod must not promote patched bytes to vanilla.
+    mgr.set_mod_enabled(&pkg.id, false).unwrap();
+    assert_eq!(fs::read(&fake_live).unwrap(), clean_bytes);
+    assert_eq!(fs::read(&mgr.vanilla_backup).unwrap(), clean_bytes);
+    mgr.set_mod_enabled(&pkg.id, true).unwrap();
+    assert_eq!(fs::read(&fake_live).unwrap(), bytes_updated);
+
+    // A different manager sees already-patched bytes and must not claim them.
+    let external = ModManager::new(fake_live.clone(), mgr.vanilla_backup.clone(), root.join("external"))
+        .with_paks(root.join("other-paks"), None)
+        .with_game_running_check(false);
+    fs::write(&fake_live, &bytes_default).unwrap();
+    let plan = external.plan_install(&pkg).unwrap();
+    assert!(!plan.can_install);
+    assert!(plan.bytecode_conflicts[0].contains("outside this manager"));
+    assert!(external.install(&pkg).is_err());
+    let pak = VmodPackage::load("examples/05_localized_pak_mod_template.vmod.json").unwrap();
+    external.install(&pak).unwrap();
+    external.set_locale("es").unwrap();
+    external.switch_profile("vanilla").unwrap();
+    assert_eq!(fs::read(&fake_live).unwrap(), bytes_default);
+    assert_eq!(fs::read(&mgr.vanilla_backup).unwrap(), clean_bytes);
+
+    // Simulate a Steam game update replacing live_cache with clean vanilla bytes -> check_game_update detects it!
+    fs::write(&fake_live, &clean_bytes).unwrap();
+    let upd = mgr.check_game_update().expect("check game update");
+    assert!(upd.update_detected, "expected game update to be detected");
+
+    // Reapply auto-ports installed mods cleanly and preserves the user's 0.85 config override!
+    let re = mgr.reapply_all().expect("reapply after simulated update");
+    assert!(re.game_update_detected);
+    assert_eq!(re.reapplied, vec!["configurable-coyote-example"]);
+    assert!(re.quarantined.is_empty());
+    assert!(re.verification.verified);
+    assert_eq!(
+        fs::read(&fake_live).unwrap(),
+        bytes_updated,
+        "reapply must preserve persisted user config overrides"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_ci_i18n_localization_and_locale_hot_reapply() {
+    let root = env::temp_dir().join("vholume_sdk_ci_i18n_test");
+    let _ = fs::remove_dir_all(&root);
+    let paks_dir = root.join("Paks");
+    fs::create_dir_all(&paks_dir).unwrap();
+
+    let pkg = VmodPackage::load("examples/05_localized_pak_mod_template.vmod.json")
+        .expect("load 05_localized_pak_mod_template.vmod.json");
+
+    let mgr = ModManager::new(
+        root.join("unused.Cache"),
+        root.join("unused.bak"),
+        root.join("state"),
+    )
+    .with_paks(paks_dir.clone(), None)
+    .with_game_running_check(false);
+
+    // Install with default locale "en"
+    let inst = mgr.install(&pkg).expect("install i18n mod");
+    assert_eq!(inst.paks_installed.len(), 1);
+    let pak_path = paks_dir.join(&inst.paks_installed[0].filename);
+    let arc_en = PakArchive::open(&pak_path).unwrap();
+    let txt_en = String::from_utf8(
+        arc_en
+            .read_entry("VHOLUME/Config/VholumeModBanner.ini")
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(txt_en.contains("Message=Modded Practice Ready"), "got: {txt_en}");
+
+    // Switch locale to "es-ES" -> falls back to "es" and hot-rebuilds _P.pak!
+    let rep_es = mgr.set_locale("es-ES").expect("set_locale es-ES");
+    assert_eq!(rep_es.reapplied, vec!["localized-hud-config-example"]);
+    assert_eq!(mgr.get_locale().unwrap(), "es-ES");
+    let arc_es = PakArchive::open(&pak_path).unwrap();
+    let txt_es = String::from_utf8(
+        arc_es
+            .read_entry("VHOLUME/Config/VholumeModBanner.ini")
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(txt_es.contains("Message=Practica con Mods Lista"), "got: {txt_es}");
+
+    // Switch locale to "ja"
+    mgr.set_locale("ja").expect("set_locale ja");
+    let arc_ja = PakArchive::open(&pak_path).unwrap();
+    let txt_ja = String::from_utf8(
+        arc_ja
+            .read_entry("VHOLUME/Config/VholumeModBanner.ini")
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(txt_ja.contains("Message=MOD Renshuu Junbi Kanryou"), "got: {txt_ja}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_ci_enable_disable_toggle_and_reverse_dep_guard() {
+    let root = env::temp_dir().join("vholume_sdk_ci_toggle_test");
+    let _ = fs::remove_dir_all(&root);
+    let paks_dir = root.join("Paks");
+    fs::create_dir_all(&paks_dir).unwrap();
+
+    let base_pkg = VmodPackage {
+        id: "base-lib".into(),
+        name: "BaseLib".into(),
+        version: "1.0.0".into(),
+        author: "test".into(),
+        uploads_off: false,
+        pak_patches: vec![PakPatchRecipe {
+            pak_name: "BaseLib".into(),
+            mount_point: DEFAULT_MOUNT_POINT.into(),
+            assets: vec![PakAssetPatch {
+                source_path: None,
+                target_path: Some("VHOLUME/Config/BaseLib.ini".into()),
+                replacements: vec![],
+                text_data: Some("base=1\n".into()),
+                base64_data: None,
+            }],
+        }],
+        ..VmodPackage::default()
+    };
+
+    let addon_pkg = VmodPackage {
+        id: "addon-mod".into(),
+        name: "AddonMod".into(),
+        version: "1.0.0".into(),
+        author: "test".into(),
+        uploads_off: false,
+        dependencies: vec![ModDependency {
+            id: "base-lib".into(),
+            min_version: Some("1.0.0".into()),
+            optional: false,
+        }],
+        pak_patches: vec![PakPatchRecipe {
+            pak_name: "AddonMod".into(),
+            mount_point: DEFAULT_MOUNT_POINT.into(),
+            assets: vec![PakAssetPatch {
+                source_path: None,
+                target_path: Some("VHOLUME/Config/AddonMod.ini".into()),
+                replacements: vec![],
+                text_data: Some("addon=1\n".into()),
+                base64_data: None,
+            }],
+        }],
+        ..VmodPackage::default()
+    };
+
+    let mgr = ModManager::new(
+        root.join("unused.Cache"),
+        root.join("unused.bak"),
+        root.join("state"),
+    )
+    .with_paks(paks_dir.clone(), None)
+    .with_game_running_check(false);
+
+    mgr.install(&base_pkg).unwrap();
+    mgr.install(&addon_pkg).unwrap();
+    assert!(paks_dir.join("VHOLUME_BaseLib_P.pak").exists());
+    assert!(paks_dir.join("VHOLUME_AddonMod_P.pak").exists());
+
+    // Disabling base-lib while addon-mod is enabled MUST be blocked!
+    let err = mgr.set_mod_enabled("base-lib", false).unwrap_err();
+    assert!(err.contains("addon-mod"), "unexpected error: {err}");
+
+    // Disable addon-mod -> its _P.pak disappears, record stays installed with enabled=false!
+    let off = mgr.set_mod_enabled("addon-mod", false).unwrap();
+    assert!(!off.enabled);
+    assert!(!paks_dir.join("VHOLUME_AddonMod_P.pak").exists());
+    assert!(paks_dir.join("VHOLUME_BaseLib_P.pak").exists());
+    let st = mgr.load_state().unwrap();
+    assert_eq!(st.installed.len(), 2);
+    assert!(!st.installed["addon-mod"].enabled);
+
+    mgr.set_locale("es-ES").unwrap();
+    mgr.save_profile("with-disabled").unwrap();
+    mgr.switch_profile("vanilla").unwrap();
+    mgr.switch_profile("with-disabled").unwrap();
+    assert_eq!(mgr.get_locale().unwrap(), "es-ES");
+    assert!(!mgr.load_state().unwrap().installed["addon-mod"].enabled);
+    let addon_pak = paks_dir.join("VHOLUME_AddonMod_P.pak");
+    assert!(!addon_pak.exists());
+    fs::write(&addon_pak, b"external").unwrap();
+    assert!(mgr.set_mod_enabled("addon-mod", true).is_err());
+    assert_eq!(fs::read(&addon_pak).unwrap(), b"external");
+    assert!(!mgr.load_state().unwrap().installed["addon-mod"].enabled);
+    fs::remove_file(&addon_pak).unwrap();
+
+    // Now disabling base-lib succeeds too
+    mgr.set_mod_enabled("base-lib", false).unwrap();
+    assert!(!paks_dir.join("VHOLUME_BaseLib_P.pak").exists());
+
+    // Re-enabling addon-mod while base-lib is disabled MUST fail
+    assert!(mgr.set_mod_enabled("addon-mod", true).is_err());
+
+    // Re-enable base-lib then addon-mod -> both _P.paks restored cleanly!
+    mgr.set_mod_enabled("base-lib", true).unwrap();
+    mgr.set_mod_enabled("addon-mod", true).unwrap();
+    assert!(paks_dir.join("VHOLUME_BaseLib_P.pak").exists());
+    assert!(paks_dir.join("VHOLUME_AddonMod_P.pak").exists());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_ci_dry_run_plan_install_conflicts_and_shared_pak() {
+    let root = env::temp_dir().join("vholume_sdk_ci_plan_test");
+    let _ = fs::remove_dir_all(&root);
+    let paks_dir = root.join("Paks");
+    fs::create_dir_all(&paks_dir).unwrap();
+
+    // Create a synthetic base pak containing a shared INI asset
+    let base_pak_path = root.join("VHOLUME-Windows.pak");
+    let mut pb = PakBuilder::new();
+    pb.add_file("VHOLUME/Config/Shared.ini", b"a=1\nb=2\n".to_vec());
+    pb.write_to(&base_pak_path).unwrap();
+
+    let mod_a = VmodPackage {
+        id: "mod-a".into(),
+        name: "ModA".into(),
+        version: "1.0.0".into(),
+        author: "test".into(),
+        uploads_off: false,
+        pak_patches: vec![PakPatchRecipe {
+            pak_name: "ModA".into(),
+            mount_point: DEFAULT_MOUNT_POINT.into(),
+            assets: vec![PakAssetPatch {
+                source_path: Some("VHOLUME/Config/Shared.ini".into()),
+                target_path: None,
+                replacements: vec![PakBytePatch::Utf8 {
+                    find_utf8: "a=1".into(),
+                    replace_utf8: "a=9".into(),
+                    expected_count: 1,
+                }],
+                text_data: None,
+                base64_data: None,
+            }],
+        }],
+        ..VmodPackage::default()
+    };
+
+    let mod_b = VmodPackage {
+        id: "mod-b".into(),
+        name: "ModB".into(),
+        version: "1.0.0".into(),
+        author: "test".into(),
+        uploads_off: false,
+        load_order: 10,
+        pak_patches: vec![PakPatchRecipe {
+            pak_name: "ModB".into(),
+            mount_point: DEFAULT_MOUNT_POINT.into(),
+            assets: vec![PakAssetPatch {
+                source_path: Some("VHOLUME/Config/Shared.ini".into()),
+                target_path: None,
+                replacements: vec![PakBytePatch::Utf8 {
+                    find_utf8: "b=2".into(),
+                    replace_utf8: "b=8".into(),
+                    expected_count: 1,
+                }],
+                text_data: None,
+                base64_data: None,
+            }],
+        }],
+        ..VmodPackage::default()
+    };
+
+    let mgr = ModManager::new(
+        root.join("unused.Cache"),
+        root.join("unused.bak"),
+        root.join("state"),
+    )
+    .with_paks(paks_dir.clone(), Some(base_pak_path))
+    .with_game_running_check(false);
+
+    mgr.install(&mod_a).unwrap();
+
+    let merged = paks_dir.join(MERGED_PAK_FILENAME);
+    fs::write(&merged, b"external").unwrap();
+    assert!(!mgr.plan_install(&mod_b).unwrap().can_install);
+    assert!(mgr.install(&mod_b).is_err());
+    assert_eq!(fs::read(&merged).unwrap(), b"external");
+    fs::remove_file(&merged).unwrap();
+
+    // Dry-run plan for mod-b predicts automatic shared-asset merging without creating merged pak!
+    let plan = mgr.plan_install(&mod_b).unwrap();
+    assert!(plan.can_install);
+    assert!(!plan.already_installed);
+    assert_eq!(plan.shared_pak_assets, vec!["VHOLUME/Config/Shared.ini"]);
+    assert!(
+        !paks_dir.join(MERGED_PAK_FILENAME).exists(),
+        "plan_install must remain strictly read-only"
+    );
+
+    // Dry-run plan for a mod with a missing dependency reports can_install=false
+    let mut bad = mod_b.clone();
+    bad.id = "mod-missing-dep".into();
+    bad.dependencies.push(ModDependency {
+        id: "nonexistent-core".into(),
+        min_version: Some("2.0.0".into()),
+        optional: false,
+    });
+    let bad_plan = mgr.plan_install(&bad).unwrap();
+    assert!(!bad_plan.can_install);
+    assert_eq!(bad_plan.dependency_errors.len(), 1);
+
+    mgr.install(&mod_b).unwrap();
+    let standalone = paks_dir.join("VHOLUME_ModA_P.pak");
+    fs::write(&standalone, b"third party").unwrap();
+    assert!(mgr.uninstall("mod-b").is_err());
+    assert_eq!(fs::read(&standalone).unwrap(), b"third party");
+    assert!(merged.exists());
+    assert_eq!(mgr.load_state().unwrap().installed.len(), 2);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_live_gvas_save_inspector() {
+    let Some(save_dir) = discover_save_dir() else {
+        return;
+    };
+    let saves = list_saves(&save_dir).expect("list VHOLUME saves");
+    assert!(!saves.is_empty(), "expected at least one .sav in SaveGames");
+    let main_sav = save_dir.join("VHOLUME_Save1.sav");
+    if main_sav.exists() {
+        let rep = inspect_save_file(&main_sav).expect("inspect VHOLUME_Save1.sav");
+        assert!(rep.header.engine_version.starts_with("5.4."));
+        assert_eq!(rep.header.save_game_class, "/Script/Angelscript.NewSaveGame");
+        assert!(!rep.properties.is_empty());
+        assert!(rep.summary.contains_key("LastLevelUnlocked"));
+    }
+}
+
+#[test]
+fn test_live_xrefs_const_search_and_asm_macros() {
+    let Some(cache_path) = find_local_clean_cache() else {
+        return;
+    };
+    let cache = Cache::open(&cache_path).expect("open clean cache");
+
+    // 1. XRef search for PlayJumpSound finds real callers in ANewParkourCharacter
+    let xrefs = cache.find_xrefs("PlayJumpSound", 20);
+    assert!(!xrefs.is_empty(), "expected xrefs to PlayJumpSound");
+
+    // 2. Constant search for f64 0.15 (vanilla coyote time) & i32 1 finds real sites with occurrence indices
+    let consts = cache.find_const_f64(0.15, 1e-6, 20);
+    assert!(!consts.is_empty(), "expected f64 0.15 constant hits");
+    let int_consts = cache.find_const_i32(1, 20);
+    assert!(!int_consts.is_empty(), "expected i32 1 constant hits");
+
+    // 3. New high-level VmAsm text macros assemble cleanly
+    let mut asm = VmAsm::new(&cache, 0, 0);
+    asm.emit_text(
+        "GUARD_LOCAL_PLAYER done\n\
+         SET_MOVEMENT_MODE Flying\n\
+         PLAY_JUMP_SOUND 0\n\
+         done:\n\
+         RET 0\n",
+    )
+    .expect("emit macro text");
+    let (bytes, _, words) = asm.finish().expect("finish macro asm");
+    assert!(words > 5 && bytes.len() == words * 4);
 }

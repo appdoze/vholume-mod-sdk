@@ -1340,6 +1340,43 @@ impl<'a> Reader<'a> {
         if self.p != self.data.len() {
             return Err(format!("{} trailing bytes after archive", self.data.len() - self.p));
         }
+
+        // Cross-check all CALL/CALLBND function IDs and CALLSYS function pointers against the
+        // archive's own symbol tables so stale/invalid references fail verification immediately
+        // instead of crashing UE's Foreground Worker at startup.
+        let valid_fids: HashSet<i32> = func_ids.iter().map(|&(fid, _)| fid).collect();
+        let valid_fptrs: HashSet<u64> = func_refs.iter().map(|f| f.ptr).collect();
+        for f in &self.funcs {
+            let code = &self.data[f.code_pos..f.code_pos + f.words * 4];
+            let mut pc = 0usize;
+            while pc < f.words {
+                let op = code[pc * 4];
+                let w = OPCODE_WORDS[op as usize] as usize;
+                if w == 0 || pc + w > f.words {
+                    break;
+                }
+                if (op == 0x09 || op == 0x8B) && w == 2 {
+                    let fid = i32::from_le_bytes(code[pc * 4 + 4..pc * 4 + 8].try_into().unwrap());
+                    if !valid_fids.contains(&fid) {
+                        self.issues.push(format!(
+                            "{} pc={pc}: unresolved CALL/CALLBND fid 0x{:X}",
+                            f.full_name(),
+                            fid as u32
+                        ));
+                    }
+                } else if op == 0x3D && w == 3 {
+                    let fptr = u64::from_le_bytes(code[pc * 4 + 4..pc * 4 + 12].try_into().unwrap());
+                    if !valid_fptrs.contains(&fptr) {
+                        self.issues.push(format!(
+                            "{} pc={pc}: unresolved CALLSYS ptr 0x{fptr:X}",
+                            f.full_name()
+                        ));
+                    }
+                }
+                pc += w;
+            }
+        }
+
         Ok(ParsedRaw {
             modules: self.modules,
             classes: self.classes,

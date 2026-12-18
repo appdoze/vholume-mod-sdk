@@ -1121,13 +1121,16 @@ fn translate_u64s(buf: &[u8], ptr_map: &HashMap<u64, u64>, align: usize) -> Vec<
     out
 }
 
-/// Translate 64-bit pointers AND 32-bit AngelScript class type IDs (`0x0800xxxx`) & function IDs.
-fn translate_code_refs(
+/// Translate 64-bit pointers AND 32-bit AngelScript class type IDs (`0x0400xxxx`/`0x0800xxxx`,
+/// plus `OP_4C` cast IDs with bit 30 set) & `CALL`/`CALLBND` function IDs (including when a
+/// site starts directly on the 4-byte `fid` operand right after `0x09`/`0x8B` in the cache).
+fn translate_code_refs_with_prev(
     buf: &[u8],
     ptr_map: &HashMap<u64, u64>,
     tid_map: &HashMap<u32, u32>,
     fid_map: &HashMap<u32, u32>,
     align: usize,
+    prev_op: Option<u8>,
 ) -> Vec<u8> {
     let mut out = buf.to_vec();
     let mut i = 0usize;
@@ -1149,8 +1152,27 @@ fn translate_code_refs(
                 continue;
             }
         }
-        if let Some(&nfid) = fid_map.get(&v32) {
-            if i >= 4 && (out[i - 4] == 0x09 || out[i - 4] == 0x8B) {
+        if hi16 == 0x4800_0000 || hi16 == 0x4400_0000 {
+            let preceded_by_cast = if i >= 4 {
+                out[i - 4] == 0x4C
+            } else {
+                i == 0 && prev_op == Some(0x4C)
+            };
+            if preceded_by_cast {
+                if let Some(&ntid) = tid_map.get(&(v32 & !0x4000_0000)) {
+                    out[i..i + 4].copy_from_slice(&(ntid | 0x4000_0000).to_le_bytes());
+                    i += 4;
+                    continue;
+                }
+            }
+        }
+        let preceded_by_call = if i >= 4 {
+            out[i - 4] == 0x09 || out[i - 4] == 0x8B
+        } else {
+            i == 0 && matches!(prev_op, Some(0x09 | 0x8B))
+        };
+        if preceded_by_call {
+            if let Some(&nfid) = fid_map.get(&v32) {
                 out[i..i + 4].copy_from_slice(&nfid.to_le_bytes());
                 i += 4;
                 continue;
@@ -1161,6 +1183,16 @@ fn translate_code_refs(
     out
 }
 
+fn translate_code_refs(
+    buf: &[u8],
+    ptr_map: &HashMap<u64, u64>,
+    tid_map: &HashMap<u32, u32>,
+    fid_map: &HashMap<u32, u32>,
+    align: usize,
+) -> Vec<u8> {
+    translate_code_refs_with_prev(buf, ptr_map, tid_map, fid_map, align, None)
+}
+
 struct PortContext<'a> {
     old: &'a Cache,
     new: &'a Cache,
@@ -1168,6 +1200,46 @@ struct PortContext<'a> {
     tid_map: HashMap<u32, u32>,
     fid_map: HashMap<u32, u32>,
     new_func_idx: HashMap<(String, String), &'a crate::cache::ScriptFunc>,
+    class_prop_deltas: HashMap<u32, HashSet<i32>>,
+}
+
+fn compute_class_prop_deltas(
+    old: &Cache,
+    new: &Cache,
+    new_func_idx: &HashMap<(String, String), &crate::cache::ScriptFunc>,
+) -> HashMap<u32, HashSet<i32>> {
+    let mut deltas: HashMap<u32, HashSet<i32>> = HashMap::new();
+    for fo in &old.funcs {
+        let Some(&fn_) = new_func_idx.get(&(fo.module.clone(), fo.full_name())) else {
+            continue;
+        };
+        if fo.words != fn_.words {
+            continue;
+        }
+        let bo = old.func_code(fo);
+        let bn = new.func_code(fn_);
+        if bo == bn {
+            continue;
+        }
+        let mut pc = 0usize;
+        while pc < fo.words {
+            let op = bo[pc * 4];
+            let w = OPCODE_WORDS[op as usize] as usize;
+            if w == 0 || pc + w > fo.words {
+                break;
+            }
+            if (op == 0x4F || op == 0xB2) && bo[pc * 4..(pc + w) * 4] != bn[pc * 4..(pc + w) * 4] {
+                let o1 = u16::from_le_bytes([bo[pc * 4 + 2], bo[pc * 4 + 3]]) as i32;
+                let o2 = u16::from_le_bytes([bn[pc * 4 + 2], bn[pc * 4 + 3]]) as i32;
+                let tid = u32::from_le_bytes(bn[pc * 4 + 4..pc * 4 + 8].try_into().unwrap());
+                if o1 != o2 {
+                    deltas.entry(tid).or_default().insert(o2 - o1);
+                }
+            }
+            pc += w;
+        }
+    }
+    deltas
 }
 
 struct PortedSite {
@@ -1175,6 +1247,202 @@ struct PortedSite {
     original: Vec<u8>,
     patched: Vec<u8>,
     kept: bool,
+}
+
+fn decode_func_insns(bytes: &[u8], code_pos: usize, words: usize) -> Vec<(usize, u8, usize)> {
+    let mut out = Vec::new();
+    let mut pc = 0usize;
+    while pc < words {
+        let Some(&op) = bytes.get(code_pos + pc * 4) else {
+            break;
+        };
+        let w = OPCODE_WORDS[op as usize] as usize;
+        if w == 0 || pc + w > words {
+            break;
+        }
+        out.push((pc, op, w));
+        pc += w;
+    }
+    out
+}
+
+/// Locate an interior bytecode site inside a resized function (`fo.words != fn_.words`)
+/// by scanning every valid instruction boundary in `fn_` for an exact opcode-sequence match
+/// scored by translated constants, call targets, type IDs, and preserved relative property gaps.
+fn locate_site_in_resized_func(
+    ctx: &PortContext<'_>,
+    fo: &crate::cache::ScriptFunc,
+    fn_: &crate::cache::ScriptFunc,
+    old_pos: usize,
+    orig: &[u8],
+) -> Option<usize> {
+    let old_pc = (old_pos - fo.code_pos) / 4;
+    let orig_words = orig.len() / 4;
+    let old_insns = decode_func_insns(&ctx.old.bytes, fo.code_pos, fo.words);
+    let start_idx = old_insns.iter().position(|&(pc, _, _)| pc == old_pc)?;
+    let mut site_insns = Vec::new();
+    let mut acc_words = 0usize;
+    for &(pc, op, w) in &old_insns[start_idx..] {
+        site_insns.push((pc - old_pc, op, w));
+        acc_words += w;
+        if acc_words >= orig_words {
+            break;
+        }
+    }
+    if acc_words != orig_words || site_insns.is_empty() {
+        return None;
+    }
+
+    let new_insns = decode_func_insns(&ctx.new.bytes, fn_.code_pos, fn_.words);
+    if new_insns.len() < site_insns.len() {
+        return None;
+    }
+
+    let t_orig = translate_code_refs(orig, &ctx.ptr_map, &ctx.tid_map, &ctx.fid_map, 4);
+    let delta_words = fn_.words as isize - fo.words as isize;
+    let shifted_pc = (old_pc as isize + delta_words).max(0) as usize;
+    let lo_pc = old_pc.min(shifted_pc);
+    let hi_pc = old_pc.max(shifted_pc);
+
+    let mut best: Option<(i64, usize)> = None;
+    for i in 0..=new_insns.len() - site_insns.len() {
+        let win = &new_insns[i..i + site_insns.len()];
+        if !win
+            .iter()
+            .zip(&site_insns)
+            .all(|(&(_, nop, nw), &(_, oop, ow))| nop == oop && nw == ow)
+        {
+            continue;
+        }
+        let cand_pc = win[0].0;
+        let cand_off = fn_.code_pos + cand_pc * 4;
+        if cand_off + orig.len() > ctx.new.bytes.len() {
+            continue;
+        }
+
+        let mut score: i64 = 0;
+        let mut prev_prop_delta: Option<i32> = None;
+
+        for (&(rel_w, op, w), &(npc, _, _)) in site_insns.iter().zip(win.iter()) {
+            let ob = &t_orig[rel_w * 4..(rel_w + w) * 4];
+            let nb = &ctx.new.bytes[fn_.code_pos + npc * 4..fn_.code_pos + (npc + w) * 4];
+            if ob == nb {
+                score += 100;
+                if ((op == 0xB2 || op == 0x4F) && w == 2)
+                    || ((op == 0xB8 || op == 0xB9) && w == 3)
+                {
+                    if prev_prop_delta == Some(0) {
+                        score += 150;
+                    }
+                    prev_prop_delta = Some(0);
+                }
+                continue;
+            }
+            match op {
+                0xB2 | 0x4F if w == 2 => {
+                    if ob[4..8] == nb[4..8] {
+                        score += 50;
+                    } else {
+                        score -= 60;
+                    }
+                    let o_off = u16::from_le_bytes([ob[2], ob[3]]) as i32;
+                    let n_off = u16::from_le_bytes([nb[2], nb[3]]) as i32;
+                    let n_tid = u32::from_le_bytes(nb[4..8].try_into().unwrap());
+                    let d = n_off - o_off;
+                    if ctx
+                        .class_prop_deltas
+                        .get(&n_tid)
+                        .is_some_and(|ds| ds.contains(&d))
+                    {
+                        score += 200;
+                    } else if d == 0 {
+                        score += 40;
+                    } else if d > 0 && d <= 0x400 {
+                        score += 10;
+                    } else if (-0x100..0).contains(&d) {
+                        score += 5;
+                    } else {
+                        score -= 30;
+                    }
+                    if let Some(pd) = prev_prop_delta {
+                        if d == pd {
+                            score += 150;
+                        } else {
+                            score -= 40;
+                        }
+                    }
+                    prev_prop_delta = Some(d);
+                }
+                0xB8 | 0xB9 if w == 3 => {
+                    if ob[8..12] == nb[8..12] {
+                        score += 50;
+                    } else {
+                        score -= 60;
+                    }
+                    let o_off = i32::from_le_bytes(ob[4..8].try_into().unwrap());
+                    let n_off = i32::from_le_bytes(nb[4..8].try_into().unwrap());
+                    let n_tid = u32::from_le_bytes(nb[8..12].try_into().unwrap());
+                    let d = n_off - o_off;
+                    if ctx
+                        .class_prop_deltas
+                        .get(&n_tid)
+                        .is_some_and(|ds| ds.contains(&d))
+                    {
+                        score += 200;
+                    } else if d == 0 {
+                        score += 40;
+                    } else if d > 0 && d <= 0x400 {
+                        score += 10;
+                    }
+                    if let Some(pd) = prev_prop_delta {
+                        if d == pd {
+                            score += 150;
+                        } else {
+                            score -= 40;
+                        }
+                    }
+                    prev_prop_delta = Some(d);
+                    if ob[2..4] == nb[2..4] {
+                        score += 15;
+                    }
+                }
+                0x4D | 0x8E | 0x4E | 0x02 | 0x2F | 0x36 if w >= 2 => {
+                    if ob[4..] == nb[4..] {
+                        score += 120;
+                    } else {
+                        score -= 60;
+                    }
+                    if ob[2..4] == nb[2..4] {
+                        score += 15;
+                    }
+                }
+                0x3D | 0x62 | 0x09 | 0x8B if w >= 2 => {
+                    if ob[4..] == nb[4..] {
+                        score += 150;
+                    } else {
+                        score -= 80;
+                    }
+                }
+                _ => {
+                    score += ob.iter().zip(nb).filter(|(a, b)| a == b).count() as i64 * 10;
+                }
+            }
+        }
+
+        // Soft proximity penalty outside [lo_pc, hi_pc] so ties pick the nearest matching block.
+        let dist = if cand_pc < lo_pc {
+            lo_pc - cand_pc
+        } else {
+            cand_pc.saturating_sub(hi_pc)
+        };
+        score -= dist as i64;
+
+        if best.is_none_or(|(bs, _)| score > bs) {
+            best = Some((score, cand_off));
+        }
+    }
+
+    best.map(|(_, off)| off)
 }
 
 fn port_one_site(
@@ -1342,10 +1610,26 @@ fn port_one_site(
         ));
     };
     let rel = old_pos as isize - fo.code_pos as isize;
-    let delta_bytes = (fn_.words as isize - fo.words as isize) * 4;
-    let n_pos = if fo.words == fn_.words {
+    let n_pos = if fo.words == fn_.words || old_pos < fo.code_pos {
         (fn_.code_pos as isize + rel) as usize
+    } else if old_pos + orig.len() == fo.fid_pos + 4 {
+        fn_.fid_pos + 4 - orig.len()
+    } else if old_pos >= fo.code_pos
+        && old_pos + orig.len() <= fo.code_pos + fo.words * 4
+        && (old_pos - fo.code_pos).is_multiple_of(4)
+        && orig.len().is_multiple_of(4)
+    {
+        match locate_site_in_resized_func(ctx, fo, fn_, old_pos, orig) {
+            Some(off) => off,
+            None => {
+                return Err(format!(
+                    "{label}: no opcode-matching site found in resized function {}",
+                    fn_.full_name()
+                ));
+            }
+        }
     } else {
+        let delta_bytes = (fn_.words as isize - fo.words as isize) * 4;
         let c1 = (fn_.code_pos as isize + rel + delta_bytes) as usize;
         let c0 = (fn_.code_pos as isize + rel) as usize;
         let score = |off: usize| -> usize {
@@ -1365,8 +1649,14 @@ fn port_one_site(
         return Err(format!("{label}: out of bounds"));
     }
     let n_orig = ctx.new.bytes[n_pos..n_pos + orig.len()].to_vec();
+    let prev_op = if old_pos >= fo.code_pos + 4 {
+        ctx.old.bytes.get(old_pos - 4).copied()
+    } else {
+        None
+    };
     let n_pat = if pat.len() > orig.len() {
-        let mut np = translate_code_refs(pat, &ctx.ptr_map, &ctx.tid_map, &ctx.fid_map, 4);
+        let mut np =
+            translate_code_refs_with_prev(pat, &ctx.ptr_map, &ctx.tid_map, &ctx.fid_map, 4, prev_op);
         let fid_rel = fo.fid_pos as isize - old_pos as isize;
         if fid_rel == (orig.len() as isize - 4) && np.len() >= 4 {
             let tail = np.len() - 4;
@@ -1378,15 +1668,21 @@ fn port_one_site(
         let reloc_mask: HashSet<usize> =
             (0..orig.len()).filter(|&i| orig[i] != n_orig[i]).collect();
         if !patch_mask.iter().any(|i| reloc_mask.contains(i)) {
-            let pat_translated =
-                translate_code_refs(pat, &ctx.ptr_map, &ctx.tid_map, &ctx.fid_map, 4);
+            let pat_translated = translate_code_refs_with_prev(
+                pat,
+                &ctx.ptr_map,
+                &ctx.tid_map,
+                &ctx.fid_map,
+                4,
+                prev_op,
+            );
             let mut np = n_orig.clone();
             for i in patch_mask {
                 np[i] = pat_translated[i];
             }
             np
         } else {
-            translate_code_refs(pat, &ctx.ptr_map, &ctx.tid_map, &ctx.fid_map, 4)
+            translate_code_refs_with_prev(pat, &ctx.ptr_map, &ctx.tid_map, &ctx.fid_map, 4, prev_op)
         }
     };
     if hint_old_start.is_none() && find_all(&ctx.new.bytes, &n_orig).len() != exp {
@@ -1413,13 +1709,16 @@ pub fn port_catalog(
     out_path: Option<&Path>,
 ) -> Result<Value, String> {
     let (tid_map, fid_map) = build_tid_and_fid_maps(old, new);
+    let new_func_idx = build_func_index(new);
+    let class_prop_deltas = compute_class_prop_deltas(old, new, &new_func_idx);
     let ctx = PortContext {
         old,
         new,
         ptr_map: old.build_bijection(new),
         tid_map,
         fid_map,
-        new_func_idx: build_func_index(new),
+        new_func_idx,
+        class_prop_deltas,
     };
     let raw = fs::read_to_string(catalog_path.as_ref()).map_err(|e| format!("read catalog: {e}"))?;
     let trimmed = raw.trim_start_matches('\u{feff}');

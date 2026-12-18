@@ -1,6 +1,6 @@
 [package]
 name = "vholume-mod-sdk"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 license = "MIT"
 description = "Zero-unsafe Rust SDK, Safe AngelScript VM Assembler & XRef Engine, UE5.4 .pak & GVAS .sav Modding Engine, Portable .vmod.json Manager, and JSON HTTP REST API for VHOLUME"
